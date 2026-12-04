@@ -219,14 +219,13 @@ describe('5.2 task case steps (spec 5.2, 7.4, 10.1 bullets 7 and 8, 11)', () => 
     assert.deepEqual(at(task('Integrate'), all), [{ action: 'close', target: 'task.merged' }]);
   });
 
-  it('Integrate: any merge fact that is not yet true gives the integration work as code_work with a null target (spec 7.4 lines 311-314)', () => {
+  it('Integrate: any merge fact that is false or absent gives the integration work as code_work with a null target (spec 7.4 lines 311-314)', () => {
     const all = Object.fromEntries(MERGE_KEYS.map((k) => [k, true]));
     const codeWork = [{ action: 'code_work', target: null }];
-    assert.deepEqual(at(task('Integrate'), { ...all, merged: false }), codeWork);
-    assert.deepEqual(at(task('Integrate'), { ...all, inScope: false }), codeWork);
-    assert.deepEqual(at(task('Integrate'), { ...all, merged: U }), codeWork);
-    assert.deepEqual(at(task('Integrate'), { ...all, handoffSent: false }), codeWork);
-    assert.deepEqual(at(task('Integrate'), { ...all, handoffSent: U }), codeWork);
+    for (const k of MERGE_KEYS) {
+      assert.deepEqual(at(task('Integrate'), { ...all, [k]: false }), codeWork, `${k} false`);
+      assert.deepEqual(at(task('Integrate'), { ...all, [k]: U }), codeWork, `${k} absent`);
+    }
   });
 
   it('Integrate: a failed mandatory check is not closed; the code role does the work again (spec 7.4 lines 311-314)', () => {
@@ -297,13 +296,13 @@ describe('malformed fact values give no step (spec 10.2 bullet 5: fail closed)',
 });
 
 describe('lastEvent and the cycle of the facts (spec 10.2 line 820, 12 decision 10)', () => {
-  it('SelfCheck with lastEvent task.change_complete and selfCheckPassed true gives checks_passed (lastEvent does not change the step)', () => {
+  it('SelfCheck with lastEvent task.change_complete and selfCheckPassed true gives checks_passed', () => {
     assert.deepEqual(at(task('SelfCheck'), { selfCheckPassed: true }, { type: 'task.change_complete' }), [
       { action: 'record', target: 'task.checks_passed' },
     ]);
   });
 
-  it('Plan with lastEvent change.task_escalated and slotFilled true gives the approval of the new plan (spec 10.4 line 858; lastEvent does not change the step)', () => {
+  it('Plan with lastEvent change.task_escalated and slotFilled true gives the approval of the new plan (spec 10.4 line 858)', () => {
     assert.deepEqual(at(change('Plan'), { slotFilled: true }, { type: 'change.task_escalated' }), [
       { action: 'ask_approval', target: 'change.plan_approved', options: ['Approve', 'Amend', 'Reject'] },
     ]);
@@ -393,8 +392,9 @@ describe('12 decision 3 (purity): the module imports only case-state.js and has 
     // Strip a line comment only where it starts a line or follows whitespace, so that a
     // string such as 'http://...' is not cut short. The header prose is removed this way.
     const code = source.split('\n').map((line) => line.replace(/(^|\s)\/\/.*$/, '$1')).join('\n');
-    // Any quote style, and a bare import with no from clause, so no import form gets past the check.
-    const imports = [...code.matchAll(/^\s*import\b[^;]*?['"]([^'"]+)['"]/gm)].map((m) => m[1]);
+    // Any quote style, a bare import with no from clause, and several imports on one line (each one
+    // starts at a line start or after a semicolon), so no import form gets past the check.
+    const imports = [...code.matchAll(/(^|;)\s*import\b[^;]*?['"]([^'"]+)['"]/gm)].map((m) => m[2]);
     assert.deepEqual(imports, ['./case-state.js']);
     assert.ok(!/\bexport\b[^;]*\bfrom\b/.test(code), 'the rules must not re-export another module');
     const forbidden = [
