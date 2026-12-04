@@ -100,7 +100,8 @@ function flagProblems(obj, path) {
 // The slot definitions (spec 9.2, 9.3). The plan criteria come from spec 9.3 and carry no seed flag.
 // The plan, requirements and scope budgets all carry seed: true and needs_user_review: true. The
 // requirements_testable and scope_reason_from_case_file criteria carry seed and needs_user_review too.
-// Coach texts are fixed (spec 10.3).
+// Coach texts are fixed (spec 10.3). U7 (version 2): requirements_testable, plan_verifiable and plan_single_purpose
+// used {id}, and a gauge verdict carries no item id, so their texts use only {reason} and {quote}.
 export const SLOT_DEFINITIONS = deepFreeze({
   schema_version: 1,
   slots: {
@@ -112,8 +113,8 @@ export const SLOT_DEFINITIONS = deepFreeze({
         } } },
       } },
       criteria: [
-        { id: 'requirements_testable', version: 1, question: 'Each requirement can be checked with a test or an observation.', kind: 'gauge', priority: 1,
-          coach_prompt: { text: 'Requirement {id} cannot be checked: {reason}. Rewrite it so that a test or an observation can show it.', placeholders: ['id', 'reason'] },
+        { id: 'requirements_testable', version: 2, question: 'Each requirement can be checked with a test or an observation.', kind: 'gauge', priority: 1,
+          coach_prompt: { text: 'A requirement cannot be checked: {reason}. Quoted: {quote}. Rewrite it so that a test or an observation can show it.', placeholders: ['reason', 'quote'] },
           seed: true, needs_user_review: true },
       ],
       budget: { attempts: 3, tool_requests: 2, user_questions: 2, seed: true, needs_user_review: true },
@@ -138,10 +139,10 @@ export const SLOT_DEFINITIONS = deepFreeze({
           coach_prompt: { text: 'This cycle exists: {list}. Remove one dependency.', placeholders: ['list'] } },
         { id: 'plan_ontology_consistent', version: 1, question: 'The answer is consistent with the ontology.', kind: 'code', priority: 4, check: 'plan_ontology_consistent',
           coach_prompt: { text: 'This contradiction exists: {justification}. Correct it.', placeholders: ['justification'] } },
-        { id: 'plan_verifiable', version: 1, question: 'Each work item tells how to verify it.', kind: 'gauge', priority: 5,
-          coach_prompt: { text: 'Work item {id} has no verification. Name a test or a check.', placeholders: ['id'] } },
-        { id: 'plan_single_purpose', version: 1, question: 'Each work item is one change with one purpose.', kind: 'gauge', priority: 6,
-          coach_prompt: { text: 'Work item {id} has two purposes: {reason}. Divide it.', placeholders: ['id', 'reason'] } },
+        { id: 'plan_verifiable', version: 2, question: 'Each work item tells how to verify it.', kind: 'gauge', priority: 5,
+          coach_prompt: { text: 'A work item has no verification: {reason}. Quoted: {quote}. Name a test or a check.', placeholders: ['reason', 'quote'] } },
+        { id: 'plan_single_purpose', version: 2, question: 'Each work item is one change with one purpose.', kind: 'gauge', priority: 6,
+          coach_prompt: { text: 'A work item has two purposes: {reason}. Quoted: {quote}. Divide it.', placeholders: ['reason', 'quote'] } },
         { id: 'plan_no_extra_scope', version: 1, question: 'The answer does not add scope that the requirements do not have.', kind: 'gauge', priority: 7,
           coach_prompt: { text: 'This is not in the requirements: {quote}. Remove it or ask the user.', placeholders: ['quote'] } },
       ],
@@ -157,6 +158,14 @@ export const SLOT_DEFINITIONS = deepFreeze({
       budget: { attempts: 3, tool_requests: 2, user_questions: 2, seed: true, needs_user_review: true },
     },
   },
+});
+
+// The coach text of a Not sure verdict (spec 9.3, 10.3 bullets 7 and 8). Not sure counts as a failed verdict until U9
+// adds the user path, and this one fixed text serves every gauge criterion, so it has no version. Its only placeholder
+// is the verdict's reason. A model never writes it (spec 10.3 bullet 8).
+export const NOT_SURE_COACH = deepFreeze({
+  text: 'The check could not confirm this criterion: {reason}. Rewrite the answer and quote the exact words that meet it.',
+  placeholders: ['reason'],
 });
 
 // ---- Schema language (spec 9.2). A body is checked against a schema node, value by value. ----
