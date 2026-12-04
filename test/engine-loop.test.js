@@ -10,7 +10,7 @@ import { getSlotDefinitions } from '../src/slot-contracts.js';
 
 // Spec 6, 7.3, 7.4, 9.2, 9.3, 9.4, 10.2, 10.3, 10.8 and 11. The advance loop runs against fake ports; the record is real.
 // U7: the fake gauge answers Yes with a quote from the answer unless a test gives another verdict. A slot with gauge
-// criteria is blocked when the gauge port is absent (see the seam tests). No test makes a model call.
+// criteria is blocked when the gauge port is absent (the missing-port tests). No test makes a model call.
 const USER = { kind: 'user' };
 const SYSTEM = { kind: 'system' };
 const PROPOSE = { kind: 'role', role: 'propose' };
@@ -41,7 +41,7 @@ function fakePorts(record, {
   ],
   selfCheckPasses = true,
   merges = true,
-  // With withGauge false (the default) there is no gauge port: a slot with gauge criteria is blocked, as in U6, so the
+  // With withGauge false (the default) there is no gauge port: a slot with gauge criteria is blocked, so the
   // downstream tests keep their case states. With withGauge true the fake gauge gives gaugeVerdict for each criterion.
   withGauge = false,
   // The fake gauge's verdict for one criterion and answer. By default it says Yes, quoting the answer's first string.
@@ -168,7 +168,7 @@ function seedDefine(record, caseId) {
 }
 
 // Requirements evidence with the requirement ids that the plan criteria read (spec 9.2).
-// The engine itself never writes requirementIds in U6: the gauge seam blocks the write (see the requirements test).
+// The engine writes requirementIds on the requirements slot_filled once the gauge passes (U7; see the real-gauge tests).
 function seedRequirements(record, caseId, requirementIds = ['r1']) {
   seed(record, caseId, SYSTEM, 'evidence.slot_filled', { slot: 'requirements', requirementIds });
 }
@@ -270,9 +270,9 @@ describe('engine loop: evidence, escalation and release (spec 7.4, 10.1)', () =>
     seedPlanned(record, 'c1');
     const approved = engine.submit(cmd('change.plan_approved', 'c1'));
     const [child] = approved.events.filter((e) => e.type === 'task.created');
-    // The child is open in Understand, where the gauge blocks its scope fill (U6). A structured scope command moves
+    // The child is open in Understand, where the scope fill is blocked by the missing gauge port. A structured scope command moves
     // it on to its self check, which fails, and the retries are used up. The parent's plan fill on re-entry is blocked
-    // by the U6 seam too, so the test does not assert on that outcome.
+    // by the missing gauge port too, so the test does not assert on that outcome.
     engine.submit(cmd('task.scope_recorded', child.caseId, PROPOSE));
     assert.equal(engine.state(child.caseId).state, 'Closed');
     assert.equal(engine.state(child.caseId).closure.reason, 'Escalated');
@@ -311,7 +311,7 @@ describe('engine loop: evidence, escalation and release (spec 7.4, 10.1)', () =>
     const [first] = approved.events.filter((e) => e.type === 'task.created');
     assert.equal(first.payload.workItemId, 'w1');
     // The change case is blocked while its child is open (spec 5.1 line 141), so w2 is not released yet.
-    // The child is open in Understand, where the gauge blocks its scope fill (U6).
+    // The child is open in Understand, where the scope fill is blocked by the missing gauge port.
     assert.deepEqual(approved.outcome, { status: 'blocked', caseId: 'c1', reason: 'open task case: 1 child case(s) open' });
     // Closing the first child releases the second work item in the same run.
     const closed = engine.submit(cmd('task.abandoned', first.caseId, TRIAGE));
@@ -485,7 +485,7 @@ describe('engine loop: guards, block reasons and restart (spec 10.1, 10.8, 11)',
   });
 
   it('when no step is legal in a change case with an open child, outcome blocked has the blockReason text (spec 10.8)', (t) => {
-    // In U6 the child's scope fill is blocked by the gauge, so the child stays open in Understand.
+    // With no gauge port, the child's scope fill is blocked, so the child stays open in Understand.
     const record = openEventRecord(tmpDir(t));
     const engine = createEngine({ record, ports: fakePorts(record) });
     seedPlanned(record, 'c1');
@@ -841,7 +841,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     assert.deepEqual(result.outcome, {
       status: 'blocked',
       caseId: 'c1',
-      reason: 'plan_criteria_covered needs requirements evidence (U7 writes it)',
+      reason: 'plan_criteria_covered needs requirements evidence',
     });
     assert.equal(fillArgs.length, 1);
   });
@@ -855,7 +855,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     assert.deepEqual(result.outcome, {
       status: 'blocked',
       caseId: 'c1',
-      reason: 'plan_criteria_covered needs requirements evidence (U7 writes it)',
+      reason: 'plan_criteria_covered needs requirements evidence',
     });
     assert.equal(fillArgs.length, 1);
   });
@@ -880,7 +880,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     assert.deepEqual(result.outcome, {
       status: 'blocked',
       caseId: 'c1',
-      reason: 'plan_criteria_covered needs requirements evidence (U7 writes it)',
+      reason: 'plan_criteria_covered needs requirements evidence',
     });
     assert.equal(fillArgs.length, 1);
     assert.equal(countPlanSlots(record, 'c1'), 0);
@@ -1094,5 +1094,77 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
     const result = engine.submit(cmd('change.accepted', 'c1'));
     assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'gauge port not configured: requirements_testable' });
     assert.equal(ports.calls.gauge, 0);
+  });
+
+  it('model ids given with no gauge port also block the gauge slot, with no gauge call and no write', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const ports = { ...fakePorts(record), models: { propose: 'fake-propose', gauge: 'fake-gauge' } };
+    const engine = createEngine({ record, ports });
+    seed(record, 'c1', USER, 'change.created');
+    const result = engine.submit(cmd('change.accepted', 'c1'));
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'gauge port not configured: requirements_testable' });
+    assert.equal(ports.calls.gauge, 0);
+    assert.equal(countOf(record, 'c1', 'evidence.slot_filled'), 0);
+  });
+
+  it('a passing plan asks the gauge the plan gauge criteria in priority order: verifiable, single purpose, extra scope (spec 9.4)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const asked = [];
+    const { ports } = scripted(record, [PASSING], undefined, {
+      withGauge: true,
+      gaugeVerdict: (criterion) => {
+        asked.push(criterion.id);
+        return { verdict: 'Yes', reason: 'ok', quote: 'do w1' };
+      },
+    });
+    const engine = createEngine({ record, ports });
+    seedDefine(record, 'c1');
+    seedRequirements(record, 'c1');
+    engine.submit(cmd('change.requirements_approved', 'c1'));
+    assert.deepEqual(asked, ['plan_verifiable', 'plan_single_purpose', 'plan_no_extra_scope']);
+    assert.equal(countPlanSlots(record, 'c1'), 1);
+  });
+
+  it('a failing plan_single_purpose stops the gauge before plan_no_extra_scope in that attempt, and the next attempt asks all three again (spec 9.4, decision 6)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const asked = [];
+    let singleFails = true;
+    const { ports } = scripted(record, [PASSING, PASSING], undefined, {
+      withGauge: true,
+      gaugeVerdict: (criterion) => {
+        asked.push(criterion.id);
+        if (criterion.id === 'plan_single_purpose' && singleFails) {
+          singleFails = false;
+          return { verdict: 'No', reason: 'two purposes', quote: 'do w1' };
+        }
+        return { verdict: 'Yes', reason: 'ok', quote: 'do w1' };
+      },
+    });
+    const engine = createEngine({ record, ports });
+    seedDefine(record, 'c1');
+    seedRequirements(record, 'c1');
+    engine.submit(cmd('change.requirements_approved', 'c1'));
+    assert.deepEqual(asked, [
+      'plan_verifiable', 'plan_single_purpose',
+      'plan_verifiable', 'plan_single_purpose', 'plan_no_extra_scope',
+    ]);
+    assert.equal(countPlanSlots(record, 'c1'), 1);
+  });
+
+  it('a gauge that changes the answer it was given does not change the answer that is written (spec 10.3 bullet 3; decision 12)', (t) => {
+    const { record, engine } = setup(t, {
+      portOptions: {
+        withGauge: true,
+        gaugeVerdict: (criterion, answer) => {
+          answer.requirements.length = 0;
+          return { verdict: 'Yes', reason: 'ok', quote: 'The page' };
+        },
+      },
+    });
+    seed(record, 'c1', USER, 'change.created');
+    const result = engine.submit(cmd('change.accepted', 'c1'));
+    assert.deepEqual(result.events.filter((e) => e.type === 'evidence.slot_filled').map((e) => e.payload), [
+      { slot: 'requirements', requirementIds: ['r1'] },
+    ]);
   });
 });

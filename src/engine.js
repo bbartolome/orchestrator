@@ -19,7 +19,9 @@
 //     released again. U10 adds the guard.
 // (e) A slot with gauge criteria is blocked when ports.gauge or ports.models is absent (U7; no write, no coach, no
 //     attempt). The attempt cap of a slot's propose answers (budget attempts) is a U8 stand-in. A Not sure verdict
-//     counts as a failed verdict until U9 adds the user path.
+//     counts as a failed verdict until U9 adds the user path. Spec 10.2 bullet 11 is checked as configuration only:
+//     ports.models.propose is not compared with the model that answered a propose call, because a propose reply
+//     carries no model id. A reply from another gauge model throws with no model_call (see judgeGauge).
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
@@ -478,7 +480,7 @@ export function createEngine({
       case 'plan_criteria_covered': {
         const requirementIds = latestRequirementIds(caseId);
         if (requirementIds === undefined) {
-          return { blocked: 'plan_criteria_covered needs requirements evidence (U7 writes it)' };
+          return { blocked: 'plan_criteria_covered needs requirements evidence' };
         }
         return checkPlanCriteriaCovered(body.workItems, requirementIds);
       }
@@ -503,10 +505,11 @@ export function createEngine({
     nonEmpty(ports?.models?.propose) && nonEmpty(ports?.models?.gauge);
 
   // Asks the gauge one gauge criterion per call, in priority order, and stops at the first failure (spec 9.4, 10.3 bullets
-  // 5 to 10). Each reply is read against the answer's strings and recorded as a triage model call (spec 10.2 bullet 12),
-  // before the read result can end the call. Returns null when every gauge criterion passes, or { criterion, kind, values }
-  // for the first failure, where kind is No or Not sure. An unreadable reply, or one from another model, throws before
-  // any write to the case (the model_call of an unreadable reply records its validation result first).
+  // 5 to 10). Each reply is read against the answer's strings and recorded as a triage model call (spec 10.2 bullet 12).
+  // Returns null when every gauge criterion passes, or { criterion, kind, values } for the first failure, where kind is
+  // No or Not sure. The gauge gets a copy of the answer, so the answer that is written is the one the code criteria
+  // examined. An unreadable reply records its model_call with ok false, then throws TypeError. A reply from another model
+  // throws with no model_call: that call goes unrecorded (decision 3 of U7; spec 10.2 bullet 12 is not met for it).
   function judgeGauge(run, caseId, slot, gaugeCriteria, body) {
     const strings = answerStringsOf(body);
     for (const criterion of gaugeCriteria) {
@@ -516,7 +519,7 @@ export function createEngine({
         caseId,
         criterion: { id: criterion.id, version: criterion.version, question: criterion.question },
         slot,
-        answer: body,
+        answer: structuredClone(body),
       });
       if (reply === null || typeof reply !== 'object' || reply.model !== ports.models.gauge) {
         throw new TypeError('gauge port must return { model, verdict } with the configured gauge model');
