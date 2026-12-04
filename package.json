@@ -1,0 +1,14 @@
+{
+  "name": "orchestrator",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Case engine for software development with AI. See spec.md.",
+  "type": "module",
+  "engines": {
+    "node": "26.x"
+  },
+  "scripts": {
+    "build": "find src test -name '*.js' -print0 | xargs -0 -n1 node --check",
+    "test": "node --test"
+  }
+}
