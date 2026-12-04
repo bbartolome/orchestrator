@@ -208,8 +208,10 @@ function slotStopOf(attempts, budgetAttempts) {
   return null;
 }
 
-// The blocked outcome of a slot stop, with the best attempt and the failed criteria (spec 10.3 bullet 13). The best attempt
-// fails the fewest criteria, and ties go to the later attempt. It is recomputed from the attempts each time.
+// The blocked outcome of a slot stop, with the best attempt and the criteria that failed on it (spec 10.3 bullet 13). The best
+// attempt fails the fewest criteria, and ties go to the later attempt. It is recomputed from the attempts each time.
+// criteriaThatFailed is labelled as such, and is partial by design: every failed code criterion, and at most one gauge
+// criterion, because the gauge stops at its first failure.
 function slotStopOutcome(caseId, slot, attempts, why) {
   let best = null;
   for (const a of attempts) {
@@ -223,7 +225,7 @@ function slotStopOutcome(caseId, slot, attempts, why) {
     reason,
     slot,
     bestAttempt: best === null ? null : { answer: best.answer, failed: best.failed },
-    failed: best === null ? [] : best.failed,
+    criteriaThatFailed: best === null ? [] : best.failed,
   };
 }
 
