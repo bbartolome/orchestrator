@@ -123,6 +123,10 @@ export const SLOT_DEFINITIONS = deepFreeze({
         workItems: { type: 'array', required: true, unique_by: 'id', items: { type: 'object', fields: {
           id: { type: 'non_empty_string', required: true },
           objective: { type: 'string', required: true, free_text: true },
+          // files, dependsOn and covers: file paths for plan_files_in_graph, and the spec 8.2 link names dependsOn and covers.
+          files: { type: 'array', required: true, items: { type: 'non_empty_string' } },
+          dependsOn: { type: 'array', required: true, items: { type: 'non_empty_string' } },
+          covers: { type: 'array', required: true, items: { type: 'non_empty_string' } },
         } } },
       } },
       criteria: [
