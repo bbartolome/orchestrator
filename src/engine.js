@@ -8,9 +8,9 @@
 // LIMITS (each is owned by a later unit; neither is changed here):
 // (a) Propose and code port calls are not recorded as evidence.model_call. Only triage and gauge calls are (the
 //     gauge is the triage role, spec 9.1). The record format is owned by U18, so the propose and code records are deferred.
-// (b) code_work with done false repeats with no cap outside Integrate, until the step budget stops
-//     the run. The cap is U8. When the budget stops a run, the cases still queued are dropped and
-//     nothing resumes them, even after a restart. A later run must submit a command to resume them.
+// (b) code_work with done false is capped by CODE_WORK_MAX_ATTEMPTS outside Integrate, and by INTEGRATE_MAX_ATTEMPTS
+//     in Integrate (U8). The step budget stays as a backstop. When the budget stops a run, the cases still queued are
+//     dropped and nothing resumes them, even after a restart. A later run must submit a command to resume them.
 // (c) A port that returns malformed output throws TypeError before that entry is written. Earlier
 //     writes in the same step may stay on disk: an evidence.attempt means an attempt started, and
 //     the case state does not change. The step runs again, so the port must be safe to repeat.
@@ -18,8 +18,9 @@
 //     plan that was not refilled after a re-entry into Plan. Then the old plan's work items are
 //     released again. U10 adds the guard.
 // (e) A slot with gauge criteria is blocked when ports.gauge or ports.models is absent (U7; no write, no coach, no
-//     attempt). The attempt cap of a slot's propose answers (budget attempts) is a U8 stand-in. A Not sure verdict
-//     counts as a failed verdict until U9 adds the user path. Spec 10.2 bullet 11 is checked as configuration only:
+//     attempt). The attempts of a slot are evidence.slot_attempt events, read from the record since the entry into the
+//     state (U8). A Not sure verdict counts as a failed verdict until U9 adds the user path. The request paths of U9
+//     (Ask user, Tool request, their budgets) are not built. Spec 10.2 bullet 11 is checked as configuration only:
 //     ports.models.propose is not compared with the model that answered a propose call, because a propose reply
 //     carries no model id. A reply from another gauge model throws with no model_call (see judgeGauge).
 import crypto from 'node:crypto';
@@ -30,11 +31,13 @@ import { NOT_SURE_COACH, getSlotDefinitions, readEnvelope } from './slot-contrac
 import { checkPlanFilesInGraph, checkPlanCriteriaCovered, checkPlanNoCycles, fillCoachText } from './code-criteria.js';
 import { VERDICTS, answerStringsOf, checkModelsDiffer, gaugeProblem, readGaugeVerdict } from './gauge.js';
 
-// U4 stand-in for U8 (spec 9.4, 10.3). Replace in U8.
-// The limit on code work in Integrate, counted from each entry into Integrate.
+// The limit on code work in Integrate, counted from each entry into Integrate. A placeholder; U8 keeps it.
 export const INTEGRATE_MAX_ATTEMPTS = 3;
-// U4 stand-in for U8 (spec 9.4, 10.3). The limit on retries after failed checks.
+// The limit on retries after failed checks. A placeholder; U8 keeps it. Spec line 376 is an owner question.
 export const SELF_CHECK_MAX_RETRIES = 2;
+// The limit on code work with done false in any state other than Integrate, counted from each entry into the state (U8).
+// A placeholder, like INTEGRATE_MAX_ATTEMPTS.
+export const CODE_WORK_MAX_ATTEMPTS = 3;
 
 const STEP_BUDGET = 200;
 const SYSTEM = Object.freeze({ kind: 'system' });
@@ -78,6 +81,20 @@ function mergeProblem(p) {
   return typeof p.value === 'boolean' ? null : 'value must be a boolean';
 }
 
+// A slot attempt is one answer examined for one slot (spec 9.4, 10.3 bullet 18). A passed one names no coached criterion and
+// no failed criteria. A failed one names its coached criterion, which must be one of its failed criteria. The answer is kept
+// in the record, so the best attempt can be recomputed on resume (U8).
+function slotAttemptProblem(p) {
+  if (!nonEmpty(p.slot)) return 'slot must be a non-empty string';
+  if (p.outcome !== 'passed' && p.outcome !== 'failed') return "outcome must be 'passed' or 'failed'";
+  if (!stringList(p.failed)) return 'failed must be an array of non-empty strings';
+  if (p.answer === undefined) return 'answer is required';
+  if (p.outcome === 'passed') {
+    return p.coached === null && p.failed.length === 0 ? null : 'a passed attempt has no coached criterion and no failed criteria';
+  }
+  return nonEmpty(p.coached) && p.failed.includes(p.coached) ? null : 'a failed attempt names a coached criterion that is in failed';
+}
+
 // The evidence vocabulary (validated on write). The engine writes all of these with a system actor.
 const EVIDENCE_RULES = {
   'evidence.slot_filled': (p) => {
@@ -95,6 +112,7 @@ const EVIDENCE_RULES = {
   'evidence.scope': boolField('outOfScope'),
   'evidence.attempt': (p) => (nonEmpty(p.step) && nonEmpty(p.state) ? null : 'step and state must be non-empty strings'),
   'evidence.attempts_exhausted': (p) => (nonEmpty(p.state) ? null : 'state must be a non-empty string'),
+  'evidence.slot_attempt': slotAttemptProblem,
   'evidence.blocker': idField('findingId'),
   'evidence.blocker_cleared': idField('findingId'),
   'evidence.model_call': (p) => (nonEmpty(p.role) && nonEmpty(p.model) ? null : 'role and model must be non-empty strings'),
@@ -173,6 +191,42 @@ const gaugeCriteriaOf = (slotDef) => slotDef.criteria
   .filter((c) => c.kind === 'gauge')
   .sort((a, b) => a.priority - b.priority);
 
+// The slot attempts of one slot since the entry into the current state of a case (U8). Read from the record only: each item
+// is the payload of one evidence.slot_attempt, in order. A step attempt (evidence.attempt) is a different type and never counts.
+function slotAttemptsOf(view, slot) {
+  return view.evidence
+    .filter(({ event, index }) => event.type === 'evidence.slot_attempt' && event.payload.slot === slot && index > view.entryIndex)
+    .map(({ event }) => event.payload);
+}
+
+// Why a slot may not be asked again, or null (spec 9.4, 10.3 bullets 11 and 12). Two failed attempts in a row that coached the
+// same criterion are no progress. Otherwise the budget caps all answers examined, passed or failed.
+function slotStopOf(attempts, budgetAttempts) {
+  const last = attempts.slice(-2);
+  if (last.length === 2 && last.every((a) => a.outcome === 'failed') && last[0].coached === last[1].coached) return 'no progress';
+  if (attempts.length >= budgetAttempts) return 'exhausted';
+  return null;
+}
+
+// The blocked outcome of a slot stop, with the best attempt and the failed criteria (spec 10.3 bullet 13). The best attempt
+// fails the fewest criteria, and ties go to the later attempt. It is recomputed from the attempts each time.
+function slotStopOutcome(caseId, slot, attempts, why) {
+  let best = null;
+  for (const a of attempts) {
+    if (a.outcome !== 'failed') continue;
+    if (best === null || a.failed.length <= best.failed.length) best = a;
+  }
+  const reason = why === 'no progress' ? `slot no progress: ${slot}` : `slot attempts exhausted: ${slot}`;
+  return {
+    status: 'blocked',
+    caseId,
+    reason,
+    slot,
+    bestAttempt: best === null ? null : { answer: best.answer, failed: best.failed },
+    failed: best === null ? [] : best.failed,
+  };
+}
+
 // The gauge output of one call: each field of the raw verdict that is read as its type, and null for any other.
 // The raw verdict is kept, not the downgraded one (the downgrade is the record's result).
 const gaugeOutput = (raw) => ({
@@ -199,6 +253,7 @@ export function createEngine({
   record,
   ports,
   integrateMaxAttempts = INTEGRATE_MAX_ATTEMPTS,
+  codeWorkMaxAttempts = CODE_WORK_MAX_ATTEMPTS,
   selfCheckMaxRetries = SELF_CHECK_MAX_RETRIES,
   newCaseId = () => crypto.randomUUID(),
   // Test seam. The real rules never return two steps of the top rank, so a tie needs this.
@@ -412,6 +467,13 @@ export function createEngine({
     appendEvent(run, caseId, SYSTEM, type, payload);
   }
 
+  // A slot attempt (U8) is written without a requeue, as a model call is: no rule reads it as a fact, so the case
+  // need not be asked again because of it. A requeue here would run the same fill again in this run.
+  function appendSlotAttempt(run, caseId, payload) {
+    assertEvidence('evidence.slot_attempt', payload);
+    appendEvent(run, caseId, SYSTEM, 'evidence.slot_attempt', payload, false);
+  }
+
   const stopIfRefused = (caseId, result) => (result.ok ? null : blocked(caseId, result.reason));
 
   // Asks the triage role to choose on a tie. Returns the offered step it chose, or null.
@@ -558,19 +620,23 @@ export function createEngine({
   }
 
   // Fills a slot from the propose role. Each reply is read against the slot contract first. A non-answer waits, with
-  // no write and no attempt spent. An answer is checked by the code criteria in priority order: a blocked criterion
-  // blocks the step, and a failed one is coached and asked again, up to the slot's attempt budget. An answer that passes
-  // every code criterion is judged by the gauge, one gauge criterion per call in priority order (U7). A No or a Not sure
-  // is a failure, coached and counted the same way. An answer that passes every gauge criterion is written.
+  // no write and no attempt spent. Before each propose call the slot's attempts since the entry into the state are read
+  // from the record: a stop (no progress, or the budget used up) ends the step with its outcome, and no call is made (U8).
+  // An answer is checked by the code criteria in priority order: a blocked criterion blocks the step, and a failed one is
+  // coached and asked again. An answer that passes every code criterion is judged by the gauge, one gauge criterion per
+  // call in priority order (U7). A No or a Not sure is a failure, coached the same way. Every answer examined is recorded
+  // as evidence.slot_attempt, passed or failed (U8). An answer that passes every gauge criterion is written.
   function fillSlot(run, caseId, step) {
     const defs = getSlotDefinitions();
     if (!Object.hasOwn(defs.slots, step.slot)) throw new TypeError('unknown slot ' + step.slot);
     const slotDef = defs.slots[step.slot];
     const codeCriteria = codeCriteriaOf(slotDef);
     const gaugeCriteria = gaugeCriteriaOf(slotDef);
-    let failedAnswers = 0;
     let coach = null;
     for (;;) {
+      const attempts = slotAttemptsOf(viewOf(snapshot(), caseId), step.slot);
+      const stop = slotStopOf(attempts, slotDef.budget.attempts);
+      if (stop !== null) return slotStopOutcome(caseId, step.slot, attempts, stop);
       // The request carries the slot's schema and criteria (spec 10.2 bullet 7), and the coach once there is one.
       const args = { caseId, step, schema: slotDef.body, criteria: slotDef.criteria };
       const reply = callPort(ports, 'propose', 'fill', coach === null ? args : { ...args, coach });
@@ -584,42 +650,55 @@ export function createEngine({
       }));
       const stuck = verdicts.find(({ verdict }) => verdict?.blocked !== undefined);
       if (stuck !== undefined) return blocked(caseId, stuck.verdict.blocked);
-      // A failed code criterion is coached first. Only an answer that passes every code criterion reaches the gauge.
-      let failure;
+      // A failed code criterion is coached first, and only an answer that passes every code criterion reaches the gauge.
+      // The failed list holds every failed code criterion; the coached one is the first failed in priority order.
+      let examined;
       const failed = verdicts.find(({ verdict }) => verdict !== null);
       if (failed !== undefined) {
-        failure = { criterionId: failed.criterion.id, text: fillCoachText(failed.criterion.coach_prompt, failed.verdict.values) };
+        examined = {
+          failed: verdicts.filter(({ verdict }) => verdict !== null).map(({ criterion }) => criterion.id),
+          coached: failed.criterion.id,
+          text: fillCoachText(failed.criterion.coach_prompt, failed.verdict.values),
+        };
       } else {
         // A slot with gauge criteria is blocked, with no write and no coach, until the gauge port is configured (U7).
         if (gaugeCriteria.length > 0 && !gaugeConfigured()) {
           return blocked(caseId, 'gauge port not configured: ' + gaugeCriteria[0].id);
         }
         const judged = judgeGauge(run, caseId, step.slot, gaugeCriteria, envelope.body);
-        if (judged === null) return writeAnswer(run, caseId, slotDef, step.slot, envelope.body);
+        if (judged === null) {
+          appendSlotAttempt(run, caseId, { slot: step.slot, outcome: 'passed', coached: null, failed: [], answer: envelope.body });
+          return writeAnswer(run, caseId, slotDef, step.slot, envelope.body);
+        }
         // Not sure is a failed verdict (spec 9.3, 10.3 bullet 8): it is coached with the fixed Not sure text.
         const coachPrompt = judged.kind === 'Not sure' ? NOT_SURE_COACH : judged.criterion.coach_prompt;
-        failure = { criterionId: judged.criterion.id, text: fillCoachText(coachPrompt, judged.values) };
+        examined = {
+          failed: [judged.criterion.id],
+          coached: judged.criterion.id,
+          text: fillCoachText(coachPrompt, judged.values),
+        };
       }
-      failedAnswers += 1;
-      // The stop after two identical failures in a row is spec 9.4 and 10.3 bullet 12, owned by U8. Until U8 lands,
-      // the cap of budget.attempts is the only stop.
-      if (failedAnswers >= slotDef.budget.attempts) return blocked(caseId, 'slot attempts exhausted: ' + step.slot);
-      coach = failure;
+      appendSlotAttempt(run, caseId, {
+        slot: step.slot, outcome: 'failed', coached: examined.coached, failed: examined.failed, answer: envelope.body,
+      });
+      coach = { criterionId: examined.coached, text: examined.text };
     }
   }
 
+  // The code_work cap (U8): every state has one. Integrate uses INTEGRATE_MAX_ATTEMPTS, and the others CODE_WORK_MAX_ATTEMPTS.
+  // Each count is of evidence.attempt events (step attempts only) in the current state since its entry, read from the record.
   function codeWork(run, caseId, step) {
     const view = viewOf(snapshot(), caseId);
-    if (view.state.state === 'Integrate') {
-      const since = view.evidence.filter(({ index }) => index > view.entryIndex).map(({ event }) => event);
-      const attempts = since.filter((e) => e.type === 'evidence.attempt' && e.payload.state === 'Integrate').length;
-      if (attempts >= integrateMaxAttempts) {
-        const recorded = since.some((e) => e.type === 'evidence.attempts_exhausted' && e.payload.state === 'Integrate');
-        if (!recorded) appendEvidence(run, caseId, 'evidence.attempts_exhausted', { state: 'Integrate' });
-        return blocked(caseId, 'integrate attempts exhausted');
-      }
+    const state = view.state.state;
+    const cap = state === 'Integrate' ? integrateMaxAttempts : codeWorkMaxAttempts;
+    const since = view.evidence.filter(({ index }) => index > view.entryIndex).map(({ event }) => event);
+    const attempts = since.filter((e) => e.type === 'evidence.attempt' && e.payload.state === state).length;
+    if (attempts >= cap) {
+      const recorded = since.some((e) => e.type === 'evidence.attempts_exhausted' && e.payload.state === state);
+      if (!recorded) appendEvidence(run, caseId, 'evidence.attempts_exhausted', { state });
+      return blocked(caseId, state === 'Integrate' ? 'integrate attempts exhausted' : `code work attempts exhausted: ${state}`);
     }
-    appendEvidence(run, caseId, 'evidence.attempt', { step: step.target ?? 'work', state: view.state.state });
+    appendEvidence(run, caseId, 'evidence.attempt', { step: step.target ?? 'work', state });
     const result = callPort(ports, 'code', 'run', { caseId, step });
     if (result === null || typeof result !== 'object' || typeof result.done !== 'boolean' || !Array.isArray(result.evidence)) {
       throw new TypeError('code port must return { done, evidence }');

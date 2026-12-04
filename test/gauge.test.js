@@ -89,6 +89,29 @@ describe('readGaugeVerdict (spec 9.3, 10.3 bullets 5 to 8): Yes, No or Not sure,
     assert.equal(read.quote, 'login form');
   });
 
+  it('a Yes with a usable quote and an empty reason is downgraded to Not sure with the fixed no-reason text (spec 10.3 bullet 6)', () => {
+    const read = readGaugeVerdict({ verdict: 'Yes', reason: '', quote: 'login form' }, ANSWER);
+    assert.equal(read.verdict, 'Not sure');
+    assert.equal(read.downgrade, NO_REASON);
+    assert.equal(read.reason, NO_REASON);
+    assert.equal(read.rawVerdict, 'Yes');
+    assert.equal(read.quote, 'login form');
+  });
+
+  it('a reason of only spaces counts as empty: a Yes is downgraded to Not sure with the no-reason text (spec 10.3 bullet 6)', () => {
+    const read = readGaugeVerdict({ verdict: 'Yes', reason: '   ', quote: 'login form' }, ANSWER);
+    assert.equal(read.verdict, 'Not sure');
+    assert.equal(read.downgrade, NO_REASON);
+    assert.equal(read.reason, NO_REASON);
+  });
+
+  it('a quote of only spaces counts as no quote: a Yes is downgraded to Not sure with the no-quote text (spec 10.3 bullet 6)', () => {
+    const read = readGaugeVerdict({ verdict: 'Yes', reason: 'ok', quote: '  \t ' }, ANSWER);
+    assert.equal(read.verdict, 'Not sure');
+    assert.equal(read.downgrade, NO_QUOTE);
+    assert.equal(read.quote, null);
+  });
+
   it('an unknown verdict is an unreadable reply, not a pass', () => {
     const read = readGaugeVerdict({ verdict: 'Pass', reason: 'ok', quote: 'login form' }, ANSWER);
     assert.equal(read.ok, false);

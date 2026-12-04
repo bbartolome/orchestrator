@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createEngine } from '../src/engine.js';
+import { CODE_WORK_MAX_ATTEMPTS, createEngine, evidenceProblem } from '../src/engine.js';
 import { openEventRecord } from '../src/event-record.js';
 import { answerStringsOf } from '../src/gauge.js';
 import { getSlotDefinitions } from '../src/slot-contracts.js';
@@ -215,21 +215,21 @@ describe('engine loop: retries, the Integrate cap and the step budget (spec 9.4,
     assert.equal(engine.state('k1').state, 'Integrate');
   });
 
-  it('the step budget stops a loop with outcome stopped: code work that never finishes repeats in Implement until 200 steps (spec 6)', (t) => {
+  it('the code_work cap: code work with done false in Implement is blocked after CODE_WORK_MAX_ATTEMPTS runs, and the cap is recorded once (spec 6, 10.3; U8)', (t) => {
     const record = openEventRecord(tmpDir(t));
-    const ports = { ...fakePorts(record), code: { run: () => ({ done: false, evidence: [] }) } };
+    let runs = 0;
+    const ports = { ...fakePorts(record), code: { run: () => { runs += 1; return { done: false, evidence: [] }; } } };
     const engine = createEngine({ record, ports });
     seedPlanned(record, 'c1');
     seed(record, 'c1', USER, 'change.plan_approved');
     // The scope is recorded by a structured command, so the child is in Implement with no fill to run.
     seed(record, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
     const result = engine.submit(cmd('task.scope_recorded', 'k1', PROPOSE));
-    assert.equal(result.ok, true);
-    assert.equal(result.outcome.status, 'stopped');
-    assert.match(result.outcome.reason, /step budget of 200/);
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'k1', reason: 'code work attempts exhausted: Implement' });
+    assert.equal(runs, CODE_WORK_MAX_ATTEMPTS);
+    assert.equal(countOf(record, 'k1', 'evidence.attempt'), CODE_WORK_MAX_ATTEMPTS);
+    assert.equal(countOf(record, 'k1', 'evidence.attempts_exhausted'), 1);
     assert.equal(engine.state('k1').state, 'Implement');
-    // Steps 1 to 200 are all code runs in Implement, one evidence.attempt each.
-    assert.equal(countOf(record, 'k1', 'evidence.attempt'), 200);
   });
 });
 
@@ -553,7 +553,7 @@ describe('engine loop: propose envelopes (spec 7.3, 10.2 bullet 8, 10.3)', () =>
   });
 
   for (const [kind, reply] of Object.entries(NON_ANSWERS)) {
-    it(`a ${kind} reply to the plan slot waits with no write; a later fill starts a fresh local count, since the durable budget is U8 (spec 7.3, 10.2 bullet 8, 10.3)`, (t) => {
+    it(`a ${kind} reply to the plan slot waits with no write; a later fill counts only its own slot attempts, and a non-answer spends none (spec 7.3, 10.2 bullet 8, 10.3; U8)`, (t) => {
       const record = openEventRecord(tmpDir(t));
       const { ports, fillArgs } = scripted(record, [reply, MISSING_FILE], GRAPH_WITHOUT_X);
       const engine = createEngine({ record, ports });
@@ -572,11 +572,15 @@ describe('engine loop: propose envelopes (spec 7.3, 10.2 bullet 8, 10.3)', () =>
       assert.equal(engine.state('c1').state, 'Plan');
 
       engine.submit(cmd('task.abandoned', 'k1', TRIAGE));
-      // The second fill gets three answers, each failing: the third is the cap. Only the second and third carry a coach.
-      assert.equal(fillArgs.length, 4);
+      // U8: the second fill gets two answers, not three, so the count is 3 calls in all. Both answers fail
+      // plan_files_in_graph, the same criterion twice in a row, so the no-progress stop ends the slot (spec 10.3 bullet 12).
+      // The non-answer spent no attempt and is not counted toward the stop: 1 call for the non-answer and 2 for the answers.
+      // The reason 'slot no progress: plan' is not returned here, because this test's submit is for k1, not c1. The reason
+      // is asserted in the plan coach-loop test, where the case's own submit returns it.
+      assert.equal(fillArgs.length, 3);
       assert.equal(fillArgs[1].coach, undefined);
       assert.equal(fillArgs[2].coach.criterionId, 'plan_files_in_graph');
-      assert.equal(fillArgs[3].coach.criterionId, 'plan_files_in_graph');
+      assert.equal(countOf(record, 'c1', 'evidence.slot_attempt'), 2);
       assert.equal(countOf(record, 'c1', 'evidence.plan'), 0);
     });
   }
@@ -635,8 +639,8 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     assert.equal(fillArgs[0].coach, undefined);
   });
 
-  // U8 adds the stop after two identical failures; until then this test pins the cap of 3.
-  it('plan coach loop: the first propose call has no coach; a failed file check is coached with the fixed text; 3 failing answers block the slot and write nothing (spec 10.3)', (t) => {
+  // U8: the same criterion failing twice in a row stops the slot (spec 10.3 bullet 12).
+  it('plan coach loop: the first propose call has no coach; a failed file check is coached with the fixed text; two failing answers for the same criterion stop the slot as no progress (spec 10.3 bullet 12)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const { ports, fillArgs } = scripted(record, [MISSING_FILE], GRAPH_WITHOUT_X);
     const engine = createEngine({ record, ports });
@@ -644,17 +648,24 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     seedRequirements(record, 'c1');
     const before = record.all().length;
     const result = engine.submit(cmd('change.requirements_approved', 'c1'));
-    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'slot attempts exhausted: plan' });
-    assert.equal(fillArgs.length, 3);
+    assert.deepEqual(result.outcome, {
+      status: 'blocked',
+      caseId: 'c1',
+      reason: 'slot no progress: plan',
+      slot: 'plan',
+      bestAttempt: { answer: MISSING_FILE.body, failed: ['plan_files_in_graph'] },
+      failed: ['plan_files_in_graph'],
+    });
+    assert.equal(fillArgs.length, 2);
     assert.equal(Object.hasOwn(fillArgs[0], 'coach'), false);
     const coach = {
       criterionId: 'plan_files_in_graph',
       text: 'These files do not exist: x.js. Use only files from the context pack.',
     };
     assert.deepEqual(fillArgs[1].coach, coach);
-    assert.deepEqual(fillArgs[2].coach, coach);
-    assert.deepEqual(typesOf(result.events), ['change.requirements_approved']);
-    assert.equal(record.all().length, before + 1);
+    // U8: each examined answer is recorded as evidence.slot_attempt. Nothing else is written: no plan, no slot_filled.
+    assert.deepEqual(typesOf(result.events), ['change.requirements_approved', 'evidence.slot_attempt', 'evidence.slot_attempt']);
+    assert.equal(record.all().length, before + 3);
   });
 
   it('plan coach: with a missing file (priority 1) and a cycle (priority 3) at once, the file is coached first, then the cycle once the file is fixed (spec 10.3 bullet 3)', (t) => {
@@ -940,7 +951,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
     assert.equal(countOf(record, 'c1', 'evidence.slot_filled'), 1);
   });
 
-  it('Not sure is a failed verdict: coached with the Not sure text, counted under the cap; three Not sure write nothing and block', (t) => {
+  it('Not sure is a failed verdict: coached with the Not sure text; two Not sure for the same criterion stop the slot as no progress, and write no plan (spec 10.3 bullets 7, 8, 12)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const { ports, fillArgs } = scripted(record, [REQS], undefined, {
       withGauge: true,
@@ -949,12 +960,19 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
     const engine = createEngine({ record, ports });
     seed(record, 'c1', USER, 'change.created');
     const result = engine.submit(cmd('change.accepted', 'c1'));
-    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'slot attempts exhausted: requirements' });
-    assert.equal(fillArgs.length, 3);
+    assert.deepEqual(result.outcome, {
+      status: 'blocked',
+      caseId: 'c1',
+      reason: 'slot no progress: requirements',
+      slot: 'requirements',
+      bestAttempt: { answer: REQS.body, failed: ['requirements_testable'] },
+      failed: ['requirements_testable'],
+    });
+    assert.equal(fillArgs.length, 2);
     assert.equal(fillArgs[1].coach.criterionId, 'requirements_testable');
     assert.equal(fillArgs[1].coach.text, NOT_SURE_TEXT('the wording is unclear'));
     assert.equal(countOf(record, 'c1', 'evidence.slot_filled'), 0);
-    assert.equal(modelCalls(record, 'c1').length, 3);
+    assert.equal(modelCalls(record, 'c1').length, 2);
   });
 
   it('Not sure, then Yes on the retry: the answer is written (Not sure never passes; it only waits for a new answer)', (t) => {
@@ -1022,10 +1040,17 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
     const gaugeKinds = getSlotDefinitions().slots.plan.criteria.filter((c) => c.kind === 'gauge').map((c) => c.id);
     assert.ok(asked.every((id) => gaugeKinds.includes(id)), 'only gauge criteria reach the gauge');
     assert.deepEqual([...new Set(asked)], ['plan_verifiable']);
-    assert.equal(asked.length, 3, 'one call per attempt, the first failing criterion only');
+    assert.equal(asked.length, 2, 'one call per attempt, the first failing criterion only; two in a row for the same criterion stop');
     assert.equal(fillArgs[1].coach.criterionId, 'plan_verifiable');
     assert.equal(fillArgs[1].coach.text, 'A work item has no verification: no test named. Quoted: do w1. Name a test or a check.');
-    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'slot attempts exhausted: plan' });
+    assert.deepEqual(result.outcome, {
+      status: 'blocked',
+      caseId: 'c1',
+      reason: 'slot no progress: plan',
+      slot: 'plan',
+      bestAttempt: { answer: PASSING.body, failed: ['plan_verifiable'] },
+      failed: ['plan_verifiable'],
+    });
     assert.equal(countPlanSlots(record, 'c1'), 0);
   });
 
@@ -1166,5 +1191,156 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
     assert.deepEqual(result.events.filter((e) => e.type === 'evidence.slot_filled').map((e) => e.payload), [
       { slot: 'requirements', requirementIds: ['r1'] },
     ]);
+  });
+});
+
+// U8: the slot attempt record, the no-progress stop, the best attempt, the durable count and the code_work cap (spec 9.4,
+// 10.3 bullets 11 to 13 and 18). Every test here is new; the existing tests above keep their meaning.
+describe('engine loop: slot attempts, the stop, the best attempt and the code_work cap (spec 9.4, 10.3; U8)', () => {
+  // One failed slot attempt as the engine writes it (spec 10.3 bullet 18).
+  const failedAttempt = (coached, failed, answer = PASSING.body) => ({ slot: 'plan', outcome: 'failed', coached, failed, answer });
+  const seedAttempt = (record, caseId, payload) => seed(record, caseId, SYSTEM, 'evidence.slot_attempt', payload);
+  // Two code failures: a missing file (priority 1) and a cycle (priority 3). The coached one is the file.
+  const FILE_AND_CYCLE = planReply(
+    item('w1', { files: ['x.js'], dependsOn: ['w2'], covers: ['r1'] }),
+    item('w2', { dependsOn: ['w1'] }),
+  );
+  // A plan that passes the code criteria and fails only plan_verifiable at the gauge (one failed criterion).
+  const GAUGE_NO_VERIFY = (criterion) => (criterion.id === 'plan_verifiable'
+    ? { verdict: 'No', reason: 'no test named', quote: 'do w1' }
+    : { verdict: 'Yes', reason: 'ok', quote: 'do w1' });
+
+  it('the validator refuses a slot attempt with no answer, a bad outcome, or an inconsistent passed or failed record (spec 10.3 bullet 18)', () => {
+    const ok = { slot: 'plan', outcome: 'failed', coached: 'plan_files_in_graph', failed: ['plan_files_in_graph'], answer: { workItems: [] } };
+    assert.equal(evidenceProblem('evidence.slot_attempt', ok), null);
+    assert.equal(evidenceProblem('evidence.slot_attempt', { ...ok, answer: undefined }), 'answer is required');
+    assert.equal(evidenceProblem('evidence.slot_attempt', { ...ok, outcome: 'Failed' }), "outcome must be 'passed' or 'failed'");
+    assert.equal(evidenceProblem('evidence.slot_attempt', { ...ok, slot: '' }), 'slot must be a non-empty string');
+    assert.equal(evidenceProblem('evidence.slot_attempt', { ...ok, failed: [''] }), 'failed must be an array of non-empty strings');
+    assert.equal(evidenceProblem('evidence.slot_attempt', { ...ok, coached: 'plan_no_cycles' }),
+      'a failed attempt names a coached criterion that is in failed');
+    assert.equal(evidenceProblem('evidence.slot_attempt', { slot: 'plan', outcome: 'passed', coached: null, failed: [], answer: {} }), null);
+    assert.equal(evidenceProblem('evidence.slot_attempt', { slot: 'plan', outcome: 'passed', coached: null, failed: ['plan_verifiable'], answer: {} }),
+      'a passed attempt has no coached criterion and no failed criteria');
+    assert.equal(evidenceProblem('evidence.slot_attempt', { slot: 'plan', outcome: 'passed', coached: 'plan_verifiable', failed: [], answer: {} }),
+      'a passed attempt has no coached criterion and no failed criteria');
+  });
+
+  it('a passing answer is recorded as a passed slot attempt before its plan and slot_filled are written (spec 9.4 write order; U8)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const { ports } = scripted(record, [PASSING], undefined, { withGauge: true });
+    const engine = createEngine({ record, ports });
+    seedDefine(record, 'c1');
+    seedRequirements(record, 'c1');
+    const result = engine.submit(cmd('change.requirements_approved', 'c1'));
+    const types = typesOf(result.events);
+    const at = types.indexOf('evidence.slot_attempt');
+    assert.ok(at >= 0 && at < types.indexOf('evidence.plan'), 'the attempt comes before the plan');
+    assert.deepEqual(result.events[at].payload, { slot: 'plan', outcome: 'passed', coached: null, failed: [], answer: PASSING.body });
+  });
+
+  it('the best attempt is the one with the fewest failed criteria, not the latest; the stop gives it with its failed list (spec 10.3 bullet 13; U8)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    // A: two code failures. B: one gauge failure. C: two code failures again. The budget of 3 stops after C.
+    const { ports } = scripted(record, [FILE_AND_CYCLE, PASSING, FILE_AND_CYCLE], GRAPH_WITHOUT_X, {
+      withGauge: true,
+      gaugeVerdict: GAUGE_NO_VERIFY,
+    });
+    const engine = createEngine({ record, ports });
+    seedDefine(record, 'c1');
+    seedRequirements(record, 'c1');
+    const result = engine.submit(cmd('change.requirements_approved', 'c1'));
+    assert.deepEqual(result.outcome, {
+      status: 'blocked',
+      caseId: 'c1',
+      reason: 'slot attempts exhausted: plan',
+      slot: 'plan',
+      bestAttempt: { answer: PASSING.body, failed: ['plan_verifiable'] },
+      failed: ['plan_verifiable'],
+    });
+  });
+
+  it('ties go to the later attempt: with one failed criterion each, the last attempt is the best (spec 10.3 bullet 13; U8)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const { ports } = scripted(record, [MISSING_FILE, PASSING, MISSING_FILE], GRAPH_WITHOUT_X, {
+      withGauge: true,
+      gaugeVerdict: GAUGE_NO_VERIFY,
+    });
+    const engine = createEngine({ record, ports });
+    seedDefine(record, 'c1');
+    seedRequirements(record, 'c1');
+    const result = engine.submit(cmd('change.requirements_approved', 'c1'));
+    assert.deepEqual(result.outcome, {
+      status: 'blocked',
+      caseId: 'c1',
+      reason: 'slot attempts exhausted: plan',
+      slot: 'plan',
+      bestAttempt: { answer: MISSING_FILE.body, failed: ['plan_files_in_graph'] },
+      failed: ['plan_files_in_graph'],
+    });
+  });
+
+  it('the attempt counter is read from the record: a new engine on the reopened store sees the same attempts, so the budget holds (spec 10.3 bullet 11; U8)', (t) => {
+    const dir = tmpDir(t);
+    const first = openEventRecord(dir);
+    seedDefine(first, 'c1');
+    seedRequirements(first, 'c1');
+    seed(first, 'c1', USER, 'change.requirements_approved');
+    // Two failed attempts with different criteria, so neither is a no-progress stop. Then the process restarts.
+    seedAttempt(first, 'c1', failedAttempt('plan_no_cycles', ['plan_no_cycles']));
+    seedAttempt(first, 'c1', failedAttempt('plan_verifiable', ['plan_verifiable']));
+    seed(first, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
+    const second = openEventRecord(dir);
+    const { ports, fillArgs } = scripted(second, [MISSING_FILE], GRAPH_WITHOUT_X);
+    const engine = createEngine({ record: second, ports });
+    // A child event enqueues its parent, so c1 is filled again. The count is 2, so one more answer is asked for.
+    engine.submit(cmd('task.abandoned', 'k1', TRIAGE));
+    assert.equal(fillArgs.length, 1, 'one answer is asked for, then the third attempt exhausts the budget');
+    assert.equal(countOf(second, 'c1', 'evidence.slot_attempt'), 3);
+    assert.equal(countPlanSlots(second, 'c1'), 0);
+    // Documented limitation (U8 handoff): the coach text is not stored, so the first call after a restart has no coach.
+    assert.equal(Object.hasOwn(fillArgs[0], 'coach'), false);
+  });
+
+  it('the slot budget reads only evidence.slot_attempt: step attempts in the same state do not count (spec 10.3 bullet 11; U8)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const { ports, fillArgs } = scripted(record, [MISSING_FILE], GRAPH_WITHOUT_X);
+    const engine = createEngine({ record, ports });
+    seedDefine(record, 'c1');
+    seedRequirements(record, 'c1');
+    seed(record, 'c1', USER, 'change.requirements_approved');
+    for (let i = 0; i < 3; i += 1) seed(record, 'c1', SYSTEM, 'evidence.attempt', { step: 'work', state: 'Plan' });
+    seed(record, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
+    engine.submit(cmd('task.abandoned', 'k1', TRIAGE));
+    // The slot count is 0, not 3, so two answers are asked for; the second repeats the criterion and stops the slot.
+    assert.equal(fillArgs.length, 2);
+    assert.equal(countOf(record, 'c1', 'evidence.slot_attempt'), 2);
+  });
+
+  it('a slot attempt does not count toward the code_work cap: code work in Implement still gets its full cap (spec 6; U8)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    let runs = 0;
+    const ports = { ...fakePorts(record), code: { run: () => { runs += 1; return { done: false, evidence: [] }; } } };
+    const engine = createEngine({ record, ports });
+    seedPlanned(record, 'c1');
+    seed(record, 'c1', USER, 'change.plan_approved');
+    seed(record, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
+    for (let i = 0; i < 3; i += 1) seedAttempt(record, 'k1', failedAttempt('plan_files_in_graph', ['plan_files_in_graph']));
+    const result = engine.submit(cmd('task.scope_recorded', 'k1', PROPOSE));
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'k1', reason: 'code work attempts exhausted: Implement' });
+    assert.equal(runs, CODE_WORK_MAX_ATTEMPTS);
+  });
+
+  it('a slot attempt does not count toward the Integrate cap either (spec 6; U8)', (t) => {
+    const { record, ports, engine } = setup(t, { portOptions: { merges: true } });
+    seed(record, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
+    seed(record, 'k1', PROPOSE, 'task.scope_recorded');
+    seed(record, 'k1', SYSTEM, 'task.change_complete');
+    seed(record, 'k1', SYSTEM, 'evidence.self_check', { passed: true });
+    for (let i = 0; i < 3; i += 1) seedAttempt(record, 'k1', failedAttempt('plan_files_in_graph', ['plan_files_in_graph']));
+    const result = engine.submit(cmd('task.checks_passed', 'k1', SYSTEM));
+    assert.equal(result.outcome.status, 'closed');
+    assert.equal(countOf(record, 'k1', 'evidence.attempts_exhausted'), 0);
+    assert.ok(ports.calls.code >= 1);
   });
 });
