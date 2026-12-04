@@ -217,7 +217,10 @@ describe('fillCoachText (spec 10.3): the fixed coach text is filled from the ver
     assert.equal(out, 'These files do not exist: src/a.js. Use only files from the context pack.');
   });
 
-  it('the real 9.3 coach text renders one work item id (the verifiable criterion)', () => {
-    assert.equal(fillCoachText(VERIFIABLE_COACH, { id: 'w2' }), 'Work item w2 has no verification. Name a test or a check.');
+  it('the verifiable gauge text renders the verdict reason and quote (U7 version 2; a verdict has no item id)', () => {
+    assert.equal(
+      fillCoachText(VERIFIABLE_COACH, { reason: 'no test named', quote: 'Add the helper' }),
+      'A work item has no verification: no test named. Quoted: Add the helper. Name a test or a check.',
+    );
   });
 });

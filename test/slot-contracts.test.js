@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   ENVELOPE_KINDS,
+  NOT_SURE_COACH,
   SLOT_DEFINITIONS,
   checkBody,
   getSlotDefinitions,
   readEnvelope,
   validateSlotDefinitions,
 } from '../src/slot-contracts.js';
+import { fillCoachText } from '../src/code-criteria.js';
 
 // Spec 7.3, 9.2, 9.3 and 10.2 to 10.3. Every value is built here; no model, file, clock or network is used.
 // Tests build copies and never change SLOT_DEFINITIONS.
@@ -39,14 +41,15 @@ const gaugeCriterion = (over = {}) => ({
   id: 'a_gauge', version: 1, question: 'Is it closed?', kind: 'gauge', priority: 2, coach_prompt: COACH, ...over,
 });
 
-// Spec 9.3 table for the plan slot: id, kind, priority and the coach text with each token written as {name}.
+// Spec 9.3 table for the plan slot: id, kind, priority and the coach text with each token written as {name}. The two
+// gauge texts that named {id} are the U7 version 2 texts: a verdict carries no item id (see src/slot-contracts.js).
 const PLAN_CRITERIA = [
   ['plan_files_in_graph', 'code', 1, 'These files do not exist: {list}. Use only files from the context pack.'],
   ['plan_criteria_covered', 'code', 2, 'No work item covers: {list}. Add a work item or tell why not.'],
   ['plan_no_cycles', 'code', 3, 'This cycle exists: {list}. Remove one dependency.'],
   ['plan_ontology_consistent', 'code', 4, 'This contradiction exists: {justification}. Correct it.'],
-  ['plan_verifiable', 'gauge', 5, 'Work item {id} has no verification. Name a test or a check.'],
-  ['plan_single_purpose', 'gauge', 6, 'Work item {id} has two purposes: {reason}. Divide it.'],
+  ['plan_verifiable', 'gauge', 5, 'A work item has no verification: {reason}. Quoted: {quote}. Name a test or a check.'],
+  ['plan_single_purpose', 'gauge', 6, 'A work item has two purposes: {reason}. Quoted: {quote}. Divide it.'],
   ['plan_no_extra_scope', 'gauge', 7, 'This is not in the requirements: {quote}. Remove it or ask the user.'],
 ];
 
@@ -579,5 +582,50 @@ describe('plan work item fields: files, dependsOn and covers are required arrays
   it('non-empty lists of strings are accepted in each field', () => {
     const full = withItem({ files: ['a.js', 'b.js'], dependsOn: ['w0'], covers: ['r1', 'r2'] });
     assert.equal(checkBody(PLAN_BODY, full).ok, true);
+  });
+});
+
+// U7 (spec 9.1, 9.3, 10.3 bullets 5 to 9): a gauge verdict carries a reason and a quote, and no item id, so every gauge
+// coach text fills from those two values only. The texts that named {id} are version 2.
+describe('U7 gauge coach texts (spec 9.3, 10.3 bullets 8 and 9): filled from the verdict, never from an id', () => {
+  const gaugeCriteria = Object.values(SLOT_DEFINITIONS.slots).flatMap((slot) => slot.criteria.filter((c) => c.kind === 'gauge'));
+  const tokensOf = (text) => [...new Set([...text.matchAll(/\{([^{}]*)\}/g)].map((m) => m[1]))].sort();
+
+  it('every gauge criterion declares only the placeholders reason and quote, and its text uses only those', () => {
+    assert.ok(gaugeCriteria.length > 0);
+    for (const c of gaugeCriteria) {
+      const allowed = c.coach_prompt.placeholders.every((p) => p === 'reason' || p === 'quote');
+      assert.ok(allowed, `${c.id} declares ${c.coach_prompt.placeholders.join(', ')}`);
+      assert.deepEqual(tokensOf(c.coach_prompt.text), [...c.coach_prompt.placeholders].sort(), `${c.id} tokens`);
+    }
+  });
+
+  it('the three criteria that used {id} are version 2, and the two that did not stay version 1', () => {
+    const version = (id) => gaugeCriteria.find((c) => c.id === id).version;
+    assert.equal(version('requirements_testable'), 2);
+    assert.equal(version('plan_verifiable'), 2);
+    assert.equal(version('plan_single_purpose'), 2);
+    assert.equal(version('plan_no_extra_scope'), 1);
+    assert.equal(version('scope_reason_from_case_file'), 1);
+  });
+
+  it('each gauge coach text fills from a verdict reason and quote, with no token left over', () => {
+    for (const c of gaugeCriteria) {
+      const out = fillCoachText(c.coach_prompt, { reason: 'the reason', quote: 'the quote' });
+      assert.equal(out.includes('{'), false, `${c.id} leaves a token: ${out}`);
+    }
+  });
+
+  it('NOT_SURE_COACH has one placeholder, reason, and its text uses only that token; it is frozen', () => {
+    assert.deepEqual(NOT_SURE_COACH.placeholders, ['reason']);
+    assert.deepEqual(tokensOf(NOT_SURE_COACH.text), ['reason']);
+    assert.equal(Object.isFrozen(NOT_SURE_COACH), true);
+  });
+
+  it('NOT_SURE_COACH fills with the reason alone', () => {
+    assert.equal(
+      fillCoachText(NOT_SURE_COACH, { reason: 'no quote from the answer was given' }),
+      'The check could not confirm this criterion: no quote from the answer was given. Rewrite the answer and quote the exact words that meet it.',
+    );
   });
 });
