@@ -31,7 +31,7 @@ function lastTransition(record, caseId) {
 
 // Fake ports. The code port finishes each phase by reading the case's last transition.
 // Propose replies are envelopes (spec 7.3). The graph holds every file and the ontology finds no contradiction.
-// The gauge seam (U6) blocks every fill that has a gauge criterion, so these replies never write.
+// These fake ports have no gauge port (U7), so a fill with a gauge criterion is blocked and these replies never write.
 function fakePorts(record, {
   plan = [
     { id: 'w1', objective: 'first', files: [], dependsOn: [], covers: [] },

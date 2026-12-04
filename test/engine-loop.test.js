@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createEngine, runGauge } from '../src/engine.js';
+import { createEngine } from '../src/engine.js';
 import { openEventRecord } from '../src/event-record.js';
+import { answerStringsOf } from '../src/gauge.js';
 import { getSlotDefinitions } from '../src/slot-contracts.js';
 
 // Spec 6, 7.3, 7.4, 9.2, 9.3, 9.4, 10.2, 10.3, 10.8 and 11. The advance loop runs against fake ports; the record is real.
-// U6: each slot with a gauge criterion is blocked by the gauge seam after its code criteria pass, so no fill writes
-// in these tests. A test that needs a case past a fill seeds the evidence, or submits a structured command.
+// U7: the fake gauge answers Yes with a quote from the answer unless a test gives another verdict. A slot with gauge
+// criteria is blocked when the gauge port is absent (see the seam tests). No test makes a model call.
 const USER = { kind: 'user' };
 const SYSTEM = { kind: 'system' };
 const PROPOSE = { kind: 'role', role: 'propose' };
@@ -40,10 +41,25 @@ function fakePorts(record, {
   ],
   selfCheckPasses = true,
   merges = true,
+  // With withGauge false (the default) there is no gauge port: a slot with gauge criteria is blocked, as in U6, so the
+  // downstream tests keep their case states. With withGauge true the fake gauge gives gaugeVerdict for each criterion.
+  withGauge = false,
+  // The fake gauge's verdict for one criterion and answer. By default it says Yes, quoting the answer's first string.
+  gaugeVerdict = (criterion, answer) => ({ verdict: 'Yes', reason: 'checkable', quote: answerStringsOf(answer)[0] }),
 } = {}) {
-  const calls = { triage: 0, propose: 0, code: 0 };
+  const calls = { triage: 0, propose: 0, code: 0, gauge: 0 };
+  const gaugePorts = withGauge ? {
+    models: { propose: 'fake-propose', gauge: 'fake-gauge' },
+    gauge: {
+      judge: ({ criterion, answer }) => {
+        calls.gauge += 1;
+        return { model: 'fake-gauge', verdict: gaugeVerdict(criterion, answer) };
+      },
+    },
+  } : {};
   return {
     calls,
+    ...gaugePorts,
     triage: {
       choose: ({ candidates }) => {
         calls.triage += 1;
@@ -130,10 +146,10 @@ const NON_ANSWERS = {
 };
 
 // Ports whose propose role gives its replies in order; the last reply repeats. Every call's argument is kept.
-function scripted(record, replies, graph = { hasFile: () => true }) {
+function scripted(record, replies, graph = { hasFile: () => true }, portOptions = {}) {
   const fillArgs = [];
   const ports = {
-    ...fakePorts(record),
+    ...fakePorts(record, portOptions),
     graph,
     propose: {
       fill: (arg) => {
@@ -383,9 +399,9 @@ describe('engine loop: release gate and port output (spec 7.4, 10.2, 10.4)', () 
     });
   });
 
-  it('a plan answer that the gauge blocks writes no plan and no slot_filled, so Plan stays unfilled (engine fillSlot; the write order waits for U7)', (t) => {
-    // The write order (evidence.plan before evidence.slot_filled, spec 9.4) is reached only after the gauge passes,
-    // and U6 never passes it. That order test waits for U7.
+  it('a plan answer with no gauge port writes no plan and no slot_filled, so Plan stays unfilled (spec 9.4; U7 missing-port block)', (t) => {
+    // The write order (evidence.plan before evidence.slot_filled) is reached only after the gauge passes; the real
+    // gauge pass is tested with a fake gauge port in the U7 gauge describe.
     const record = openEventRecord(tmpDir(t));
     const { ports } = scripted(record, [PASSING]);
     const engine = createEngine({ record, ports });
@@ -395,7 +411,7 @@ describe('engine loop: release gate and port output (spec 7.4, 10.2, 10.4)', () 
     assert.deepEqual(result.outcome, {
       status: 'blocked',
       caseId: 'c1',
-      reason: 'gauge criteria not available (U7): plan_verifiable, plan_single_purpose, plan_no_extra_scope',
+      reason: 'gauge port not configured: plan_verifiable',
     });
     assert.deepEqual(typesOf(result.events), ['change.requirements_approved']);
     assert.equal(countOf(record, 'c1', 'evidence.plan'), 0);
@@ -566,10 +582,9 @@ describe('engine loop: propose envelopes (spec 7.3, 10.2 bullet 8, 10.3)', () =>
   }
 });
 
-describe('engine loop: the gauge seam and the plan code criteria (spec 9.3, 10.3; U6)', () => {
-  it('a requirements answer that passes its code criteria is blocked by the gauge seam, with no write (spec 9.3, 10.3; U6)', (t) => {
-    // The requirements write, with requirementIds on evidence.slot_filled, is never reached by an engine test in U6:
-    // the gauge seam blocks before writeAnswer runs. That test waits for U7.
+describe('engine loop: the missing gauge port and the plan code criteria (spec 9.3, 10.3; U7)', () => {
+  it('a requirements answer that passes its code criteria is blocked when the gauge port is absent, with no write (spec 9.3, 10.3; U7)', (t) => {
+    // The gauge is not configured in this setup, so the block comes before any gauge call and before writeAnswer.
     const { record, engine, ports } = setup(t);
     seed(record, 'c1', USER, 'change.created');
     const before = record.all().length;
@@ -577,14 +592,14 @@ describe('engine loop: the gauge seam and the plan code criteria (spec 9.3, 10.3
     assert.deepEqual(result.outcome, {
       status: 'blocked',
       caseId: 'c1',
-      reason: 'gauge criteria not available (U7): requirements_testable',
+      reason: 'gauge port not configured: requirements_testable',
     });
     assert.deepEqual(typesOf(result.events), ['change.accepted']);
     assert.equal(record.all().length, before + 1);
     assert.equal(ports.calls.propose, 1);
   });
 
-  it('a scope answer is blocked by the gauge seam, with no write (spec 9.3 scope_reason_from_case_file, 10.3; U6)', (t) => {
+  it('a scope answer is blocked when the gauge port is absent, with no write (spec 9.3 scope_reason_from_case_file, 10.3; U7)', (t) => {
     const { record, engine, ports } = setup(t);
     seedPlanned(record, 'c1');
     seed(record, 'c1', USER, 'change.plan_approved');
@@ -594,14 +609,14 @@ describe('engine loop: the gauge seam and the plan code criteria (spec 9.3, 10.3
     assert.deepEqual(result.outcome, {
       status: 'blocked',
       caseId: 'k1',
-      reason: 'gauge criteria not available (U7): scope_reason_from_case_file',
+      reason: 'gauge port not configured: scope_reason_from_case_file',
     });
     assert.deepEqual(typesOf(result.events), ['task.created']);
     assert.equal(record.all().length, before + 1);
     assert.equal(ports.calls.propose, 1);
   });
 
-  it('a plan answer that passes its code criteria is blocked by the gauge seam, naming its three gauge criteria, with no write (spec 9.3, 10.3; U6)', (t) => {
+  it('a plan answer that passes its code criteria is blocked when the gauge port is absent, naming the first gauge criterion, with no write (spec 9.3, 10.3; U7)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const { ports, fillArgs } = scripted(record, [PASSING]);
     const engine = createEngine({ record, ports });
@@ -612,7 +627,7 @@ describe('engine loop: the gauge seam and the plan code criteria (spec 9.3, 10.3
     assert.deepEqual(result.outcome, {
       status: 'blocked',
       caseId: 'c1',
-      reason: 'gauge criteria not available (U7): plan_verifiable, plan_single_purpose, plan_no_extra_scope',
+      reason: 'gauge port not configured: plan_verifiable',
     });
     assert.deepEqual(typesOf(result.events), ['change.requirements_approved']);
     assert.equal(record.all().length, before + 1);
@@ -669,7 +684,7 @@ describe('engine loop: the gauge seam and the plan code criteria (spec 9.3, 10.3
     assert.deepEqual(result.outcome, {
       status: 'blocked',
       caseId: 'c1',
-      reason: 'gauge criteria not available (U7): plan_verifiable, plan_single_purpose, plan_no_extra_scope',
+      reason: 'gauge port not configured: plan_verifiable',
     });
   });
 
@@ -691,7 +706,7 @@ describe('engine loop: the gauge seam and the plan code criteria (spec 9.3, 10.3
       text: 'No work item covers: r1. Add a work item or tell why not.',
     });
     assert.equal(result.outcome.status, 'blocked');
-    assert.match(result.outcome.reason, /gauge criteria not available \(U7\)/);
+    assert.match(result.outcome.reason, /gauge port not configured: plan_verifiable/);
   });
 
   it('the propose call carries the slot schema and criteria, and the call after a failure also carries the coach (spec 10.2 bullet 7)', (t) => {
@@ -789,7 +804,7 @@ describe('engine loop: the gauge seam and the plan code criteria (spec 9.3, 10.3
     assert.deepEqual(result.outcome, {
       status: 'blocked',
       caseId: 'c1',
-      reason: 'gauge criteria not available (U7): plan_verifiable, plan_single_purpose, plan_no_extra_scope',
+      reason: 'gauge port not configured: plan_verifiable',
     });
   });
 
@@ -871,11 +886,213 @@ describe('engine loop: the gauge seam and the plan code criteria (spec 9.3, 10.3
     assert.equal(countPlanSlots(record, 'c1'), 0);
   });
 
-  it('runGauge: null for a slot with no gauge criterion, and the U7 reason for the real plan slot (spec 10.3; U6 seam)', () => {
-    assert.equal(runGauge({ criteria: [{ id: 'x', kind: 'code', check: 'x', priority: 1 }] }), null);
-    assert.equal(
-      runGauge(getSlotDefinitions().slots.plan),
-      'gauge criteria not available (U7): plan_verifiable, plan_single_purpose, plan_no_extra_scope',
-    );
+});
+
+// U7 (spec 9.1, 9.3, 9.4, 10.2 bullets 11 and 12, 10.3 bullets 5 to 11): the real gauge loop, with a fake gauge port.
+// Every gauge in these tests is a fake; no test makes a model call.
+describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4, 10.2, 10.3; U7)', () => {
+  const REQS = answer({ requirements: [{ id: 'r1', text: 'The page loads.' }] });
+  const NOT_SURE_TEXT = (reason) => `The check could not confirm this criterion: ${reason}. Rewrite the answer and quote the exact words that meet it.`;
+  const modelCalls = (record, caseId) => record.byCase(caseId).filter((e) => e.type === 'evidence.model_call');
+
+  it('a Yes on the requirements answer writes its slot_filled with the requirement ids, and records one gauge call', (t) => {
+    const { record, engine, ports } = setup(t, { portOptions: { withGauge: true } });
+    seed(record, 'c1', USER, 'change.created');
+    const result = engine.submit(cmd('change.accepted', 'c1'));
+    assert.deepEqual(result.events.filter((e) => e.type === 'evidence.slot_filled').map((e) => e.payload), [
+      { slot: 'requirements', requirementIds: ['r1'] },
+    ]);
+    assert.equal(ports.calls.gauge, 1);
+    const calls = modelCalls(record, 'c1');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].payload, {
+      role: 'triage',
+      model: 'fake-gauge',
+      input: {
+        criterionId: 'requirements_testable',
+        criterionVersion: 2,
+        slot: 'requirements',
+        answer: { requirements: [{ id: 'r1', text: 'The page loads.' }] },
+      },
+      output: { verdict: 'Yes', reason: 'checkable', quote: 'r1' },
+      result: { ok: true },
+    });
+  });
+
+  it('a No is coached with the criterion text filled from the verdict, and the next attempt passes (spec 10.3 bullets 9 and 10)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    let n = 0;
+    const { ports, fillArgs } = scripted(record, [REQS, REQS], undefined, {
+      withGauge: true,
+      gaugeVerdict: () => (n++ === 0
+        ? { verdict: 'No', reason: 'it names no test', quote: 'The page' }
+        : { verdict: 'Yes', reason: 'ok', quote: 'The page' }),
+    });
+    const engine = createEngine({ record, ports });
+    seed(record, 'c1', USER, 'change.created');
+    engine.submit(cmd('change.accepted', 'c1'));
+    assert.equal(fillArgs.length, 2);
+    assert.equal(fillArgs[0].coach, undefined);
+    assert.deepEqual(fillArgs[1].coach, {
+      criterionId: 'requirements_testable',
+      text: 'A requirement cannot be checked: it names no test. Quoted: The page. Rewrite it so that a test or an observation can show it.',
+    });
+    assert.equal(countOf(record, 'c1', 'evidence.slot_filled'), 1);
+  });
+
+  it('Not sure is a failed verdict: coached with the Not sure text, counted under the cap; three Not sure write nothing and block', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const { ports, fillArgs } = scripted(record, [REQS], undefined, {
+      withGauge: true,
+      gaugeVerdict: () => ({ verdict: 'Not sure', reason: 'the wording is unclear' }),
+    });
+    const engine = createEngine({ record, ports });
+    seed(record, 'c1', USER, 'change.created');
+    const result = engine.submit(cmd('change.accepted', 'c1'));
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'slot attempts exhausted: requirements' });
+    assert.equal(fillArgs.length, 3);
+    assert.equal(fillArgs[1].coach.criterionId, 'requirements_testable');
+    assert.equal(fillArgs[1].coach.text, NOT_SURE_TEXT('the wording is unclear'));
+    assert.equal(countOf(record, 'c1', 'evidence.slot_filled'), 0);
+    assert.equal(modelCalls(record, 'c1').length, 3);
+  });
+
+  it('Not sure, then Yes on the retry: the answer is written (Not sure never passes; it only waits for a new answer)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    let n = 0;
+    const { ports, fillArgs } = scripted(record, [REQS, REQS], undefined, {
+      withGauge: true,
+      gaugeVerdict: () => (n++ === 0 ? { verdict: 'Not sure', reason: 'unclear' } : { verdict: 'Yes', reason: 'ok', quote: 'The page' }),
+    });
+    const engine = createEngine({ record, ports });
+    seed(record, 'c1', USER, 'change.created');
+    engine.submit(cmd('change.accepted', 'c1'));
+    assert.equal(fillArgs.length, 2);
+    assert.equal(countOf(record, 'c1', 'evidence.slot_filled'), 1);
+  });
+
+  it('a Yes with no quote is downgraded to Not sure: coached with the Not sure text, and recorded with ok false (spec 10.3 bullet 7)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    let n = 0;
+    const { ports, fillArgs } = scripted(record, [REQS, REQS], undefined, {
+      withGauge: true,
+      gaugeVerdict: () => (n++ === 0 ? { verdict: 'Yes', reason: 'fine' } : { verdict: 'Yes', reason: 'ok', quote: 'The page' }),
+    });
+    const engine = createEngine({ record, ports });
+    seed(record, 'c1', USER, 'change.created');
+    engine.submit(cmd('change.accepted', 'c1'));
+    assert.equal(fillArgs[1].coach.text, NOT_SURE_TEXT('fine'));
+    const first = modelCalls(record, 'c1')[0].payload;
+    assert.deepEqual(first.output, { verdict: 'Yes', reason: 'fine', quote: null });
+    assert.deepEqual(first.result, { ok: false, reason: 'no quote from the answer was given' });
+  });
+
+  it('a quote that is not in the answer is Not sure: the coach uses the Not sure text, never the criterion text (spec 10.3 bullet 7)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    let n = 0;
+    const { ports, fillArgs } = scripted(record, [REQS, REQS], undefined, {
+      withGauge: true,
+      gaugeVerdict: () => (n++ === 0
+        ? { verdict: 'No', reason: 'it names no test', quote: 'Words the answer never said' }
+        : { verdict: 'Yes', reason: 'ok', quote: 'The page' }),
+    });
+    const engine = createEngine({ record, ports });
+    seed(record, 'c1', USER, 'change.created');
+    engine.submit(cmd('change.accepted', 'c1'));
+    assert.equal(fillArgs[1].coach.text, NOT_SURE_TEXT('it names no test'));
+    assert.deepEqual(modelCalls(record, 'c1')[0].payload.result, { ok: false, reason: 'the quote is not in the answer' });
+  });
+
+  it('the gauge is asked one gauge criterion per call, in priority order, and stops at the first failure; it never sees a code criterion (spec 9.4, 10.3 bullets 4 and 5)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const asked = [];
+    const { ports, fillArgs } = scripted(record, [PASSING, PASSING], undefined, {
+      withGauge: true,
+      gaugeVerdict: (criterion) => {
+        asked.push(criterion.id);
+        return criterion.id === 'plan_verifiable'
+          ? { verdict: 'No', reason: 'no test named', quote: 'do w1' }
+          : { verdict: 'Yes', reason: 'ok', quote: 'do w1' };
+      },
+    });
+    const engine = createEngine({ record, ports });
+    seedDefine(record, 'c1');
+    seedRequirements(record, 'c1');
+    const result = engine.submit(cmd('change.requirements_approved', 'c1'));
+    const gaugeKinds = getSlotDefinitions().slots.plan.criteria.filter((c) => c.kind === 'gauge').map((c) => c.id);
+    assert.ok(asked.every((id) => gaugeKinds.includes(id)), 'only gauge criteria reach the gauge');
+    assert.deepEqual([...new Set(asked)], ['plan_verifiable']);
+    assert.equal(asked.length, 3, 'one call per attempt, the first failing criterion only');
+    assert.equal(fillArgs[1].coach.criterionId, 'plan_verifiable');
+    assert.equal(fillArgs[1].coach.text, 'A work item has no verification: no test named. Quoted: do w1. Name a test or a check.');
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'slot attempts exhausted: plan' });
+    assert.equal(countPlanSlots(record, 'c1'), 0);
+  });
+
+  it('the plan fill with a fake gauge that says Yes writes the plan, then its slot_filled (spec 9.4 write order)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const { ports } = scripted(record, [PASSING], undefined, { withGauge: true });
+    const engine = createEngine({ record, ports });
+    seedDefine(record, 'c1');
+    seedRequirements(record, 'c1');
+    const result = engine.submit(cmd('change.requirements_approved', 'c1'));
+    const writes = result.events.map((e) => e.type).filter((t2) => t2 === 'evidence.plan' || t2 === 'evidence.slot_filled');
+    assert.deepEqual(writes, ['evidence.plan', 'evidence.slot_filled']);
+    assert.equal(ports.calls.gauge, 3);
+  });
+
+  it('the scope fill of a child case with a fake gauge that says Yes writes its transition (objective and scope)', (t) => {
+    const { record, engine, ports } = setup(t, { portOptions: { withGauge: true } });
+    seedPlanned(record, 'c1');
+    seed(record, 'c1', USER, 'change.plan_approved');
+    const result = engine.submit(cmd('task.created', 'k1', SYSTEM, { parentCaseId: 'c1', workItemId: 'w1' }));
+    assert.ok(result.events.some((e) => e.type === 'task.scope_recorded' && e.caseId === 'k1'));
+    assert.equal(ports.calls.gauge, 1);
+    assert.notEqual(engine.state('k1').state, 'Understand');
+  });
+
+  it('a gauge reply from a model other than the configured gauge model throws, with no write to the case', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const ports = { ...fakePorts(record, { withGauge: true }), gauge: { judge: () => ({ model: 'other-model', verdict: { verdict: 'Yes', reason: 'ok', quote: 'r1' } }) } };
+    const engine = createEngine({ record, ports });
+    seed(record, 'c1', USER, 'change.created');
+    assert.throws(() => engine.submit(cmd('change.accepted', 'c1')), /configured gauge model/);
+    assert.deepEqual(typesOf(record.byCase('c1')), ['change.created', 'change.accepted']);
+  });
+
+  it('an unreadable gauge reply throws after its model_call records ok false, and writes no slot_filled', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const ports = { ...fakePorts(record, { withGauge: true }), gauge: { judge: () => ({ model: 'fake-gauge', verdict: { verdict: 'Pass', reason: 'ok', quote: 'r1' } }) } };
+    const engine = createEngine({ record, ports });
+    seed(record, 'c1', USER, 'change.created');
+    assert.throws(() => engine.submit(cmd('change.accepted', 'c1')), /gauge reply refused/);
+    const calls = modelCalls(record, 'c1');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].payload.result.ok, false);
+    assert.deepEqual(calls[0].payload.output, { verdict: null, reason: 'ok', quote: 'r1' });
+    assert.equal(countOf(record, 'c1', 'evidence.slot_filled'), 0);
+  });
+
+  it('equal propose and gauge model ids are refused at construction, before any call (spec 10.2 bullet 11)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const ports = { ...fakePorts(record, { withGauge: true }), models: { propose: 'same', gauge: 'same' } };
+    assert.throws(() => createEngine({ record, ports }), /must differ from the propose model/);
+  });
+
+  it('a missing gauge model id is refused at construction when the model ids are given', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const ports = { ...fakePorts(record, { withGauge: true }), models: { propose: 'fake-propose' } };
+    assert.throws(() => createEngine({ record, ports }), /non-empty strings/);
+  });
+
+  it('a gauge port without the model ids blocks the gauge slot with the missing-port reason, and makes no gauge call', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const ports = { ...fakePorts(record, { withGauge: true }) };
+    delete ports.models;
+    const engine = createEngine({ record, ports });
+    seed(record, 'c1', USER, 'change.created');
+    const result = engine.submit(cmd('change.accepted', 'c1'));
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'gauge port not configured: requirements_testable' });
+    assert.equal(ports.calls.gauge, 0);
   });
 });

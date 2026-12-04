@@ -6,8 +6,8 @@
 // the only timestamps are the record's own.
 //
 // LIMITS (each is owned by a later unit; neither is changed here):
-// (a) Propose and code port calls are not recorded as evidence.model_call. Only triage calls are.
-//     The record format is owned by U18, so the propose and code records are deferred.
+// (a) Propose and code port calls are not recorded as evidence.model_call. Only triage and gauge calls are (the
+//     gauge is the triage role, spec 9.1). The record format is owned by U18, so the propose and code records are deferred.
 // (b) code_work with done false repeats with no cap outside Integrate, until the step budget stops
 //     the run. The cap is U8. When the budget stops a run, the cases still queued are dropped and
 //     nothing resumes them, even after a restart. A later run must submit a command to resume them.
@@ -17,14 +17,16 @@
 // (d) An approval (change.plan_approved) has no slot guard in case-state.js, so a user can approve a
 //     plan that was not refilled after a re-entry into Plan. Then the old plan's work items are
 //     released again. U10 adds the guard.
-// (e) U6 blocks every slot that has gauge criteria until U7 writes the gauge (runGauge). The attempt cap
-//     of a slot's propose answers (budget attempts) is a U8 stand-in.
+// (e) A slot with gauge criteria is blocked when ports.gauge or ports.models is absent (U7; no write, no coach, no
+//     attempt). The attempt cap of a slot's propose answers (budget attempts) is a U8 stand-in. A Not sure verdict
+//     counts as a failed verdict until U9 adds the user path.
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
 import { legalSteps, selectStep } from './legal-steps.js';
-import { getSlotDefinitions, readEnvelope } from './slot-contracts.js';
+import { NOT_SURE_COACH, getSlotDefinitions, readEnvelope } from './slot-contracts.js';
 import { checkPlanFilesInGraph, checkPlanCriteriaCovered, checkPlanNoCycles, fillCoachText } from './code-criteria.js';
+import { VERDICTS, answerStringsOf, checkModelsDiffer, gaugeProblem, readGaugeVerdict } from './gauge.js';
 
 // U4 stand-in for U8 (spec 9.4, 10.3). Replace in U8.
 // The limit on code work in Integrate, counted from each entry into Integrate.
@@ -115,7 +117,9 @@ function assertEvidence(type, payload) {
 }
 
 // U4 minimal shape; U18 owns the format. Add fields only; never rename or remove.
-// Input and output hold only {action, target, slot} of steps, never case text or reasoning.
+// A triage choice holds only {action, target, slot} of steps in input and output, never case text or reasoning. A
+// gauge call (U7, the triage role as gauge) holds the criterion and the validated answer in input, and the raw verdict
+// in output. The answer is stored inline, as the owner's decision for U7 (storage of answers is owner item (e)).
 function modelCallPayload({ model, input, output, result }) {
   return { role: 'triage', model, input, output, result };
 }
@@ -162,11 +166,18 @@ const codeCriteriaOf = (slotDef) => slotDef.criteria
   .filter((c) => c.kind === 'code')
   .sort((a, b) => a.priority - b.priority);
 
-// U6 blocks every slot that has gauge criteria until U7 writes the gauge. Returns null when the slot has none.
-export function runGauge(slotDef) {
-  const ids = slotDef.criteria.filter((c) => c.kind === 'gauge').map((c) => c.id);
-  return ids.length === 0 ? null : 'gauge criteria not available (U7): ' + ids.join(', ');
-}
+// The gauge criteria of a slot, lowest priority number first (spec 9.4: the engine coaches the highest priority first).
+const gaugeCriteriaOf = (slotDef) => slotDef.criteria
+  .filter((c) => c.kind === 'gauge')
+  .sort((a, b) => a.priority - b.priority);
+
+// The gauge output of one call: each field of the raw verdict that is read as its type, and null for any other.
+// The raw verdict is kept, not the downgraded one (the downgrade is the record's result).
+const gaugeOutput = (raw) => ({
+  verdict: VERDICTS.includes(raw?.verdict) ? raw.verdict : null,
+  reason: typeof raw?.reason === 'string' ? raw.reason : null,
+  quote: typeof raw?.quote === 'string' ? raw.quote : null,
+});
 
 // The writes of a passing answer, as data. An event_choice slot gives one transition; any other slot gives evidence.
 // Pure: nothing is written here.
@@ -191,6 +202,12 @@ export function createEngine({
   // Test seam. The real rules never return two steps of the top rank, so a tie needs this.
   legalStepsOf = legalSteps,
 }) {
+  // When the model ids are given, the gauge model must differ from the propose model (spec 10.2 bullet 11). Refused here,
+  // at construction, before any call.
+  if (ports?.models !== undefined) {
+    const why = checkModelsDiffer(ports.models?.propose, ports.models?.gauge);
+    if (why !== null) throw new TypeError(why);
+  }
   // Every event in global order, with its global index, grouped by case.
   function snapshot() {
     const all = record.all();
@@ -481,6 +498,49 @@ export function createEngine({
     }
   }
 
+  // The gauge is configured when its port and both model ids are present. A slot with gauge criteria is blocked without it.
+  const gaugeConfigured = () => typeof ports?.gauge?.judge === 'function' &&
+    nonEmpty(ports?.models?.propose) && nonEmpty(ports?.models?.gauge);
+
+  // Asks the gauge one gauge criterion per call, in priority order, and stops at the first failure (spec 9.4, 10.3 bullets
+  // 5 to 10). Each reply is read against the answer's strings and recorded as a triage model call (spec 10.2 bullet 12),
+  // before the read result can end the call. Returns null when every gauge criterion passes, or { criterion, kind, values }
+  // for the first failure, where kind is No or Not sure. An unreadable reply, or one from another model, throws before
+  // any write to the case (the model_call of an unreadable reply records its validation result first).
+  function judgeGauge(run, caseId, slot, gaugeCriteria, body) {
+    const strings = answerStringsOf(body);
+    for (const criterion of gaugeCriteria) {
+      const misuse = gaugeProblem(criterion);
+      if (misuse !== null) throw new TypeError(misuse);
+      const reply = callPort(ports, 'gauge', 'judge', {
+        caseId,
+        criterion: { id: criterion.id, version: criterion.version, question: criterion.question },
+        slot,
+        answer: body,
+      });
+      if (reply === null || typeof reply !== 'object' || reply.model !== ports.models.gauge) {
+        throw new TypeError('gauge port must return { model, verdict } with the configured gauge model');
+      }
+      const read = readGaugeVerdict(reply.verdict, strings);
+      const input = { criterionId: criterion.id, criterionVersion: criterion.version, slot, answer: body };
+      let result;
+      if (!read.ok) result = { ok: false, reason: read.problems.join('; ') };
+      else if (read.downgrade !== null) result = { ok: false, reason: read.downgrade };
+      else result = { ok: true };
+      appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
+        model: reply.model,
+        input,
+        output: gaugeOutput(reply.verdict),
+        result,
+      }), false);
+      if (!read.ok) throw new TypeError('gauge reply refused: ' + read.problems.join('; '));
+      if (read.verdict === 'Yes') continue;
+      const values = read.verdict === 'No' ? { reason: read.reason, quote: read.quote } : { reason: read.reason };
+      return { criterion, kind: read.verdict, values };
+    }
+    return null;
+  }
+
   // Writes an answer that passed every check, as the writes answerWrites gives. An event_choice answer is a transition
   // that the rules check; any other is evidence. Every evidence entry is checked before the first one is written.
   function writeAnswer(run, caseId, slotDef, slot, body) {
@@ -496,13 +556,15 @@ export function createEngine({
 
   // Fills a slot from the propose role. Each reply is read against the slot contract first. A non-answer waits, with
   // no write and no attempt spent. An answer is checked by the code criteria in priority order: a blocked criterion
-  // blocks the step, and a failed one is coached and asked again, up to the slot's attempt budget. A passing answer
-  // that the gauge blocks writes nothing. Otherwise the answer is written.
+  // blocks the step, and a failed one is coached and asked again, up to the slot's attempt budget. An answer that passes
+  // every code criterion is judged by the gauge, one gauge criterion per call in priority order (U7). A No or a Not sure
+  // is a failure, coached and counted the same way. An answer that passes every gauge criterion is written.
   function fillSlot(run, caseId, step) {
     const defs = getSlotDefinitions();
     if (!Object.hasOwn(defs.slots, step.slot)) throw new TypeError('unknown slot ' + step.slot);
     const slotDef = defs.slots[step.slot];
     const codeCriteria = codeCriteriaOf(slotDef);
+    const gaugeCriteria = gaugeCriteriaOf(slotDef);
     let failedAnswers = 0;
     let coach = null;
     for (;;) {
@@ -519,20 +581,27 @@ export function createEngine({
       }));
       const stuck = verdicts.find(({ verdict }) => verdict?.blocked !== undefined);
       if (stuck !== undefined) return blocked(caseId, stuck.verdict.blocked);
+      // A failed code criterion is coached first. Only an answer that passes every code criterion reaches the gauge.
+      let failure;
       const failed = verdicts.find(({ verdict }) => verdict !== null);
-      if (failed === undefined) {
-        const gaugeReason = runGauge(slotDef);
-        if (gaugeReason !== null) return blocked(caseId, gaugeReason);
-        return writeAnswer(run, caseId, slotDef, step.slot, envelope.body);
+      if (failed !== undefined) {
+        failure = { criterionId: failed.criterion.id, text: fillCoachText(failed.criterion.coach_prompt, failed.verdict.values) };
+      } else {
+        // A slot with gauge criteria is blocked, with no write and no coach, until the gauge port is configured (U7).
+        if (gaugeCriteria.length > 0 && !gaugeConfigured()) {
+          return blocked(caseId, 'gauge port not configured: ' + gaugeCriteria[0].id);
+        }
+        const judged = judgeGauge(run, caseId, step.slot, gaugeCriteria, envelope.body);
+        if (judged === null) return writeAnswer(run, caseId, slotDef, step.slot, envelope.body);
+        // Not sure is a failed verdict (spec 9.3, 10.3 bullet 8): it is coached with the fixed Not sure text.
+        const coachPrompt = judged.kind === 'Not sure' ? NOT_SURE_COACH : judged.criterion.coach_prompt;
+        failure = { criterionId: judged.criterion.id, text: fillCoachText(coachPrompt, judged.values) };
       }
       failedAnswers += 1;
       // The stop after two identical failures in a row is spec 9.4 and 10.3 bullet 12, owned by U8. Until U8 lands,
       // the cap of budget.attempts is the only stop.
       if (failedAnswers >= slotDef.budget.attempts) return blocked(caseId, 'slot attempts exhausted: ' + step.slot);
-      coach = {
-        criterionId: failed.criterion.id,
-        text: fillCoachText(failed.criterion.coach_prompt, failed.verdict.values),
-      };
+      coach = failure;
     }
   }
 
