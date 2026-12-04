@@ -1,0 +1,279 @@
+// Case state: the state machines for change cases and task cases.
+// Implements spec.md section 5.1 (change case states and edges), 5.2 (task case states
+// and edges), 10.1 (state comes from events only; a closed case does not reopen; a task
+// case has exactly one parent and does not expand its scope; a parent does not close
+// while a child is open; a closure records its reason and decider), 10.2 bullet 2 (legal
+// steps are a function of state and facts only), 10.4 (actor rules) and 11 (guards; a
+// fact that is missing fails its guard). Section 12, decision 3: pure functions only, with
+// no imports, no I/O, no clock, no randomness and no model calls.
+//
+// foldCase and applyEvent check the event shape and the transition table, but not the
+// guards: guards need facts, so checkEvent and legalSteps take them. Event ids and
+// timestamps never enter the state.
+export class CaseStateError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'CaseStateError';
+  }
+}
+
+// True only for objects made by a literal, Object.create(null) or JSON.parse.
+const isPlainObject = (v) => {
+  if (v === null || typeof v !== 'object') return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+const isNonNullObject = (v) => v !== null && typeof v === 'object';
+const isNonEmptyString = (v) => typeof v === 'string' && v.length > 0;
+const isCount = (v) => Number.isInteger(v) && v >= 0;
+// Facts that are not a plain object count as no facts, so every guard fails closed.
+const factsOf = (facts) => (isPlainObject(facts) ? facts : {});
+
+const NO_OPEN = (f) => f.openChildren === 0;
+
+// Transition table, in spec order. from: states the event may be written from. to: the
+// state after it. closes: the closure reason. actors: actor kinds allowed to write it
+// (absent means any actor). guard: a function of facts that must return true.
+const TABLE = {
+  change: {
+    'change.created': { from: ['None'], to: 'Intake' },
+    'change.accepted': { from: ['Intake'], to: 'Define' },
+    // No actor restriction here. The user approval flow is out of scope (U10). Spec 10.4 line 858 applies once that unit lands.
+    'change.requirements_approved': { from: ['Define'], to: 'Plan' },
+    // No actor restriction here. The user approval flow is out of scope (U10). Spec 10.4 line 858 applies once that unit lands.
+    'change.plan_approved': { from: ['Plan'], to: 'Execute' },
+    'change.task_escalated': { from: ['Execute'], to: 'Plan' },
+    'change.tasks_resolved': { from: ['Execute'], to: 'Verify', guard: NO_OPEN },
+    'change.criterion_unmet': {
+      from: ['Verify'],
+      to: 'Plan',
+      guard: (f) => f.acceptanceEvidence === false,
+    },
+    'change.outcome_accepted': {
+      from: ['Verify'],
+      to: 'Closed',
+      closes: 'Resolved',
+      actors: ['user'],
+      guard: (f) =>
+        f.acceptanceEvidence === true && f.blockerOpen === false && f.openChildren === 0,
+    },
+    'change.rejected': {
+      from: ['Intake'],
+      to: 'Closed',
+      closes: 'Rejected',
+      actors: ['user'],
+      guard: NO_OPEN,
+    },
+    'change.duplicate': {
+      from: ['Intake'],
+      to: 'Closed',
+      closes: 'Duplicate',
+      actors: ['user'],
+      guard: NO_OPEN,
+    },
+    // Not in the spec 5.1/5.2 diagrams. Added so that every section 11 reason code is reachable (decision 3).
+    'change.withdrawn': {
+      from: ['Intake', 'Define', 'Plan', 'Execute', 'Verify'],
+      to: 'Closed',
+      closes: 'Withdrawn',
+      actors: ['user'],
+      guard: NO_OPEN,
+    },
+    // Not in the spec 5.1/5.2 diagrams. Added so that every section 11 reason code is reachable (decision 3).
+    'change.not_feasible': {
+      from: ['Intake', 'Define', 'Plan', 'Execute', 'Verify'],
+      to: 'Closed',
+      closes: 'Not feasible',
+      actors: ['user'],
+      guard: NO_OPEN,
+    },
+  },
+  task: {
+    'task.created': { from: ['None'], to: 'Understand' },
+    'task.scope_recorded': { from: ['Understand'], to: 'Implement' },
+    'task.change_complete': { from: ['Implement'], to: 'SelfCheck' },
+    'task.check_failed': {
+      from: ['SelfCheck'],
+      to: 'Implement',
+      guard: (f) => f.selfCheckPassed === false && f.retriesLeft === true,
+    },
+    'task.checks_passed': {
+      from: ['SelfCheck'],
+      to: 'Integrate',
+      guard: (f) => f.selfCheckPassed === true,
+    },
+    'task.retries_exhausted': {
+      from: ['SelfCheck'],
+      to: 'Closed',
+      closes: 'Escalated',
+      actors: ['system'],
+      guard: (f) => f.selfCheckPassed === false && f.retriesLeft === false,
+    },
+    'task.merged': {
+      from: ['Integrate'],
+      to: 'Closed',
+      closes: 'Resolved',
+      actors: ['system'],
+      guard: (f) =>
+        f.merged === true && f.mandatoryChecksPass === true && f.objectivesTested === true &&
+        f.inScope === true && f.policyTasksDone === true && f.handoffSent === true,
+    },
+    'task.escalated': {
+      from: ['Understand'],
+      to: 'Closed',
+      closes: 'Escalated',
+      actors: ['role', 'system'],
+    },
+    'task.scope_violation': {
+      from: ['Implement'],
+      to: 'Closed',
+      closes: 'Escalated',
+      actors: ['system'],
+      guard: (f) => f.outOfScope === true,
+    },
+    // Not in the spec 5.1/5.2 diagrams. Added so that every section 11 reason code is reachable (decision 3).
+    'task.split': {
+      from: ['Understand', 'Implement', 'SelfCheck', 'Integrate'],
+      to: 'Closed',
+      closes: 'Split',
+      actors: ['role', 'system'],
+    },
+    // Not in the spec 5.1/5.2 diagrams. Added so that every section 11 reason code is reachable (decision 3).
+    'task.abandoned': {
+      from: ['Understand', 'Implement', 'SelfCheck', 'Integrate'],
+      to: 'Closed',
+      closes: 'Abandoned',
+      actors: ['role', 'system'],
+    },
+  },
+};
+
+function tableFor(kind) {
+  return Object.hasOwn(TABLE, kind) ? TABLE[kind] : undefined;
+}
+
+function entryFor(kind, type) {
+  const table = tableFor(kind);
+  return table !== undefined && Object.hasOwn(table, type) ? table[type] : undefined;
+}
+
+// The kind of an event type is the part before its first '.'.
+function kindOfType(type) {
+  const dot = type.indexOf('.');
+  return dot === -1 ? type : type.slice(0, dot);
+}
+
+function actorKindOf(event) {
+  return isNonNullObject(event.actor) ? event.actor.kind : undefined;
+}
+
+// Returns why the event may not be applied to a case in this state, or null when it may.
+// facts undefined skips the guards (the fold is events-only).
+function problem(state, event, facts) {
+  if (state.state === 'Closed') return 'case is closed and must not open again';
+  if (!isPlainObject(event) || !isNonEmptyString(event.type) || !isPlainObject(event.payload)) {
+    return 'event must have a type and a payload object';
+  }
+  const { type, payload } = event;
+  if (kindOfType(type) !== state.kind) {
+    return `event type ${type} does not belong to a ${state.kind} case`;
+  }
+  if (!isNonEmptyString(event.caseId)) return 'caseId must be a non-empty string';
+  if (state.caseId !== null && event.caseId !== state.caseId) {
+    return 'event belongs to another case';
+  }
+  const entry = entryFor(state.kind, type);
+  if (entry === undefined) return `unknown event type ${type}`;
+  if (!entry.from.includes(state.state)) {
+    return `event type ${type} is not legal from state ${state.state}`;
+  }
+  const actorKind = actorKindOf(event);
+  if (entry.actors !== undefined && !entry.actors.includes(actorKind)) {
+    return `actor kind ${actorKind} may not write ${type}`;
+  }
+  if (payload.parentCaseId !== undefined) {
+    if (state.kind === 'change') return 'a change case has no parent';
+    if (!isNonEmptyString(payload.parentCaseId)) return 'parentCaseId must be a non-empty string';
+    if (state.parent !== null && payload.parentCaseId !== state.parent) {
+      return 'a task case has exactly one parent';
+    }
+  }
+  if (type === 'task.created' && !isNonEmptyString(payload.parentCaseId)) {
+    return 'a task case must name its parent in task.created';
+  }
+  if (payload.parentCaseId !== undefined && payload.parentCaseId === event.caseId) {
+    return 'a case cannot be its own parent';
+  }
+  if (payload.linkedCaseId !== undefined && payload.linkedCaseId === event.caseId) {
+    return 'a case cannot link to itself';
+  }
+  if (payload.linkedCaseId !== undefined) {
+    if (state.state !== 'None') return 'a link must be on the opening event';
+    if (!isNonEmptyString(payload.linkedCaseId)) return 'linkedCaseId must be a non-empty string';
+    if (!isNonEmptyString(payload.work)) return 'a linked new case must record new work';
+  }
+  if (facts !== undefined && entry.guard !== undefined && !entry.guard(facts)) {
+    return `guard failed for ${type}`;
+  }
+  return null;
+}
+
+// Folds the events of one case, in order, into its state. Throws TypeError for bad
+// arguments and CaseStateError for an event that is not legal.
+export function foldCase(kind, events) {
+  if (kind !== 'change' && kind !== 'task') throw new TypeError('kind must be change or task');
+  if (!Array.isArray(events)) throw new TypeError('events must be an array');
+  let state = { kind, caseId: null, state: 'None', parent: null, link: null, closure: null };
+  for (const event of events) state = applyEvent(state, event);
+  return state;
+}
+
+// Returns the state after the event, as a new object. Throws CaseStateError when the event
+// is not legal. The input state and event are not changed.
+export function applyEvent(state, event) {
+  const why = problem(state, event, undefined);
+  if (why !== null) throw new CaseStateError(why);
+  const entry = entryFor(state.kind, event.type);
+  const { payload } = event;
+  return {
+    kind: state.kind,
+    caseId: state.caseId ?? event.caseId,
+    state: entry.to,
+    parent: state.parent ?? payload.parentCaseId ?? null,
+    link: payload.linkedCaseId !== undefined
+      ? { caseId: payload.linkedCaseId, work: payload.work }
+      : state.link,
+    closure: entry.closes !== undefined
+      ? { reason: entry.closes, decider: { ...event.actor } }
+      : state.closure,
+  };
+}
+
+// Returns { ok: true } when the event may be written now. A rule failure, including a failed
+// guard, returns { ok: false, reason }. A null or undefined state throws a TypeError (argument error).
+export function checkEvent(state, event, facts = {}) {
+  const reason = problem(state, event, factsOf(facts));
+  return reason === null ? { ok: true } : { ok: false, reason };
+}
+
+// Returns the event types that may be written next, in table order. Actors and payload
+// checks are not applied here. Returns [] for a closed case.
+export function legalSteps(state, facts = {}) {
+  const table = tableFor(state.kind);
+  if (state.state === 'Closed' || table === undefined) return [];
+  const f = factsOf(facts);
+  return Object.keys(table).filter((type) => {
+    const entry = table[type];
+    return entry.from.includes(state.state) && (entry.guard === undefined || entry.guard(f));
+  });
+}
+
+// Returns why a change case must not close yet, or null. Only an open change case with a
+// known count of open child cases can be blocked.
+export function blockReason(state, facts = {}) {
+  if (state.kind !== 'change' || state.state === 'Closed') return null;
+  const { openChildren } = factsOf(facts);
+  if (!isCount(openChildren)) return 'child case status is not known';
+  if (openChildren > 0) return `open task case: ${openChildren} child case(s) open`;
+  return null;
+}
