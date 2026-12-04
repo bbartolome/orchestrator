@@ -23,6 +23,8 @@
 //     (Ask user, Tool request, their budgets) are not built. Spec 10.2 bullet 11 is checked as configuration only:
 //     ports.models.propose is not compared with the model that answered a propose call, because a propose reply
 //     carries no model id. A reply from another gauge model throws with no model_call (see judgeGauge).
+// (f) The coach text of a failed attempt is not stored (U8). After a restart, the first propose call for the slot has no
+//     coach. The attempt count and the stop are durable: they are read from evidence.slot_attempt. A fix is a later unit.
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
