@@ -17,10 +17,14 @@
 // (d) An approval (change.plan_approved) has no slot guard in case-state.js, so a user can approve a
 //     plan that was not refilled after a re-entry into Plan. Then the old plan's work items are
 //     released again. U10 adds the guard.
+// (e) U6 blocks every slot that has gauge criteria until U7 writes the gauge (runGauge). The attempt cap
+//     of a slot's propose answers (budget attempts) is a U8 stand-in.
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
 import { legalSteps, selectStep } from './legal-steps.js';
+import { getSlotDefinitions, readEnvelope } from './slot-contracts.js';
+import { checkPlanFilesInGraph, checkPlanCriteriaCovered, checkPlanNoCycles, fillCoachText } from './code-criteria.js';
 
 // U4 stand-in for U8 (spec 9.4, 10.3). Replace in U8.
 // The limit on code work in Integrate, counted from each entry into Integrate.
@@ -45,12 +49,20 @@ const nonEmpty = (v) => typeof v === 'string' && v.length > 0;
 const boolField = (name) => (p) => (typeof p[name] === 'boolean' ? null : `${name} must be a boolean`);
 const idField = (name) => (p) => (nonEmpty(p[name]) ? null : `${name} must be a non-empty string`);
 
+// An array whose every item is a non-empty string.
+const stringList = (v) => Array.isArray(v) && v.every(nonEmpty);
+// An array of non-empty strings with at least one item.
+const nonEmptyStringList = (v) => stringList(v) && v.length > 0;
+
 function planProblem(p) {
   if (!Array.isArray(p.workItems)) return 'workItems must be an array';
   const ids = new Set();
   for (const w of p.workItems) {
     if (!isPlainObject(w) || !nonEmpty(w.id)) return 'each work item needs a non-empty string id';
     if (typeof w.objective !== 'string') return 'each work item needs a string objective';
+    if (!stringList(w.files) || !stringList(w.dependsOn) || !stringList(w.covers)) {
+      return 'each work item needs files, dependsOn and covers as arrays of non-empty strings';
+    }
     if (ids.has(w.id)) return `duplicate work item id ${w.id}`;
     ids.add(w.id);
   }
@@ -64,7 +76,14 @@ function mergeProblem(p) {
 
 // The evidence vocabulary (validated on write). The engine writes all of these with a system actor.
 const EVIDENCE_RULES = {
-  'evidence.slot_filled': (p) => (nonEmpty(p.slot) ? null : 'slot must be a non-empty string'),
+  'evidence.slot_filled': (p) => {
+    if (!nonEmpty(p.slot)) return 'slot must be a non-empty string';
+    if (p.requirementIds !== undefined) {
+      if (p.slot !== 'requirements') return 'requirementIds is allowed only on the requirements slot';
+      if (!nonEmptyStringList(p.requirementIds)) return 'requirementIds must be a non-empty array of non-empty strings';
+    }
+    return null;
+  },
   'evidence.plan': planProblem,
   'evidence.self_check': boolField('passed'),
   'evidence.acceptance': boolField('passed'),
@@ -84,7 +103,7 @@ const CODE_EVIDENCE = {
   Integrate: ['evidence.merge'],
 };
 
-function evidenceProblem(type, payload) {
+export function evidenceProblem(type, payload) {
   if (!Object.hasOwn(EVIDENCE_RULES, type)) return 'unknown evidence type';
   if (!isPlainObject(payload)) return 'payload must be a plain object';
   return EVIDENCE_RULES[type](payload);
@@ -136,6 +155,31 @@ function commandProblem(command) {
   if (!nonEmpty(command.caseId)) return 'caseId must be a non-empty string';
   if (!isPlainObject(command.payload)) return 'payload must be a plain object';
   return commandActorProblem(command.actor);
+}
+
+// The code criteria of a slot, lowest priority number first. A new array, so the frozen definitions are not sorted.
+const codeCriteriaOf = (slotDef) => slotDef.criteria
+  .filter((c) => c.kind === 'code')
+  .sort((a, b) => a.priority - b.priority);
+
+// U6 blocks every slot that has gauge criteria until U7 writes the gauge. Returns null when the slot has none.
+export function runGauge(slotDef) {
+  const ids = slotDef.criteria.filter((c) => c.kind === 'gauge').map((c) => c.id);
+  return ids.length === 0 ? null : 'gauge criteria not available (U7): ' + ids.join(', ');
+}
+
+// The writes of a passing answer, as data. An event_choice slot gives one transition; any other slot gives evidence.
+// Pure: nothing is written here.
+export function answerWrites(slotDef, slot, body) {
+  if (slotDef.body.type === 'event_choice') return { transition: { type: body.event, payload: body.payload } };
+  // The plan is written first, so a failed slot_filled write leaves the slot unfilled.
+  if (slot === 'plan') {
+    return { evidence: [['evidence.plan', { workItems: body.workItems }], ['evidence.slot_filled', { slot: 'plan' }]] };
+  }
+  if (slot === 'requirements') {
+    return { evidence: [['evidence.slot_filled', { slot: 'requirements', requirementIds: body.requirements.map((r) => r.id) }]] };
+  }
+  return { evidence: [['evidence.slot_filled', { slot }]] };
 }
 
 export function createEngine({
@@ -391,23 +435,105 @@ export function createEngine({
     return stopIfRefused(caseId, result);
   }
 
-  function fillSlot(run, caseId, step) {
-    const result = callPort(ports, 'propose', 'fill', { caseId, step });
-    if (Array.isArray(step.targets)) {
-      const event = result?.event;
-      if (!isPlainObject(event) || !step.targets.includes(event.type) || !isPlainObject(event.payload)) {
-        throw new TypeError('propose result must be an event of one of the step targets');
+  // The requirement ids of this case, from the LATEST requirements slot_filled evidence. A newer event with no ids
+  // gives undefined, so an older event's ids are never used. undefined when there is no such evidence.
+  function latestRequirementIds(caseId) {
+    const latest = viewOf(snapshot(), caseId).evidence
+      .map(({ event }) => event)
+      .filter((e) => e.type === 'evidence.slot_filled' && e.payload.slot === 'requirements')
+      .at(-1);
+    return latest?.payload.requirementIds;
+  }
+
+  // One code criterion on the answer body. Returns null when it passes, { values } when it fails, or { blocked }
+  // when its input is not available. A criterion whose port is absent is never a pass. An unknown check throws.
+  function codeVerdict(caseId, check, body) {
+    switch (check) {
+      case 'plan_files_in_graph':
+        if (typeof ports?.graph?.hasFile !== 'function') {
+          return { blocked: 'plan_files_in_graph needs the code graph (U12)' };
+        }
+        return checkPlanFilesInGraph(body.workItems, (path) => {
+          const present = ports.graph.hasFile(path);
+          if (typeof present !== 'boolean') throw new TypeError('graph port hasFile must return a boolean');
+          return present;
+        });
+      case 'plan_criteria_covered': {
+        const requirementIds = latestRequirementIds(caseId);
+        if (requirementIds === undefined) {
+          return { blocked: 'plan_criteria_covered needs requirements evidence (U7 writes it)' };
+        }
+        return checkPlanCriteriaCovered(body.workItems, requirementIds);
       }
-      return stopIfRefused(caseId, appendTransition(run, caseId, ROLE_PROPOSE, event.type, event.payload));
+      case 'plan_no_cycles':
+        return checkPlanNoCycles(body.workItems);
+      case 'plan_ontology_consistent': {
+        if (typeof ports?.ontology?.check !== 'function') {
+          return { blocked: 'plan_ontology_consistent needs the ontology (U13)' };
+        }
+        const why = ports.ontology.check(body);
+        if (why === null) return null;
+        if (!nonEmpty(why)) throw new TypeError('ontology port check must return null or a non-empty string');
+        return { values: { justification: why } };
+      }
+      default:
+        throw new TypeError('unknown code check ' + check);
     }
-    if (result === null || typeof result !== 'object') throw new TypeError('propose result must be an object');
-    // For the plan slot the plan is written first, so a failed slot_filled write leaves the slot unfilled.
-    const writes = step.slot === 'plan'
-      ? [['evidence.plan', { workItems: result.workItems }], ['evidence.slot_filled', { slot: step.slot }]]
-      : [['evidence.slot_filled', { slot: step.slot }]];
-    writes.forEach(([type, payload]) => assertEvidence(type, payload));
-    for (const [type, payload] of writes) appendEvidence(run, caseId, type, payload);
+  }
+
+  // Writes an answer that passed every check, as the writes answerWrites gives. An event_choice answer is a transition
+  // that the rules check; any other is evidence. Every evidence entry is checked before the first one is written.
+  function writeAnswer(run, caseId, slotDef, slot, body) {
+    const result = answerWrites(slotDef, slot, body);
+    if (result.transition) {
+      const { type, payload } = result.transition;
+      return stopIfRefused(caseId, appendTransition(run, caseId, ROLE_PROPOSE, type, payload));
+    }
+    result.evidence.forEach(([type, payload]) => assertEvidence(type, payload));
+    for (const [type, payload] of result.evidence) appendEvidence(run, caseId, type, payload);
     return null;
+  }
+
+  // Fills a slot from the propose role. Each reply is read against the slot contract first. A non-answer waits, with
+  // no write and no attempt spent. An answer is checked by the code criteria in priority order: a blocked criterion
+  // blocks the step, and a failed one is coached and asked again, up to the slot's attempt budget. A passing answer
+  // that the gauge blocks writes nothing. Otherwise the answer is written.
+  function fillSlot(run, caseId, step) {
+    const defs = getSlotDefinitions();
+    if (!Object.hasOwn(defs.slots, step.slot)) throw new TypeError('unknown slot ' + step.slot);
+    const slotDef = defs.slots[step.slot];
+    const codeCriteria = codeCriteriaOf(slotDef);
+    let failedAnswers = 0;
+    let coach = null;
+    for (;;) {
+      // The request carries the slot's schema and criteria (spec 10.2 bullet 7), and the coach once there is one.
+      const args = { caseId, step, schema: slotDef.body, criteria: slotDef.criteria };
+      const reply = callPort(ports, 'propose', 'fill', coach === null ? args : { ...args, coach });
+      const read = readEnvelope(reply, slotDef, step.targets);
+      if (!read.ok) throw new TypeError('propose reply refused: ' + read.problems.join('; '));
+      const { envelope } = read;
+      if (envelope.kind !== 'answer') return { status: 'waiting', caseId, step, envelope };
+      const verdicts = codeCriteria.map((criterion) => ({
+        criterion,
+        verdict: codeVerdict(caseId, criterion.check, envelope.body),
+      }));
+      const stuck = verdicts.find(({ verdict }) => verdict?.blocked !== undefined);
+      if (stuck !== undefined) return blocked(caseId, stuck.verdict.blocked);
+      const failed = verdicts.find(({ verdict }) => verdict !== null);
+      if (failed === undefined) {
+        const gaugeReason = runGauge(slotDef);
+        if (gaugeReason !== null) return blocked(caseId, gaugeReason);
+        return writeAnswer(run, caseId, slotDef, step.slot, envelope.body);
+      }
+      failedAnswers += 1;
+      // The stop after two identical failures in a row is spec 9.4 and 10.3 bullet 12, owned by U8. Until U8 lands,
+      // the cap of budget.attempts is the only stop.
+      if (failedAnswers >= slotDef.budget.attempts) return blocked(caseId, 'slot attempts exhausted: ' + step.slot);
+      coach = {
+        criterionId: failed.criterion.id,
+        text: fillCoachText(failed.criterion.coach_prompt, failed.verdict.values),
+      };
+    }
   }
 
   function codeWork(run, caseId, step) {

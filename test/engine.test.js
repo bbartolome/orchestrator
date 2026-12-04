@@ -3,15 +3,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createEngine } from '../src/engine.js';
+import { answerWrites, createEngine, evidenceProblem } from '../src/engine.js';
 import { openEventRecord } from '../src/event-record.js';
 import { legalSteps } from '../src/legal-steps.js';
+import { getSlotDefinitions } from '../src/slot-contracts.js';
 
 // Spec 6, 10.2 and 12. Every port is a fake. The record is a real store in a temp directory.
 const USER = { kind: 'user' };
 const SYSTEM = { kind: 'system' };
 const TRIAGE = { kind: 'role', role: 'triage' };
 const MERGE_FACTS = ['merged', 'mandatoryChecksPass', 'objectivesTested', 'inScope', 'policyTasksDone', 'handoffSent'];
+const SCOPE = 'objective and scope';
 
 const cmd = (type, caseId, actor = USER, payload = {}) => ({ type, caseId, actor, payload });
 const seed = (record, caseId, actor, type, payload = {}) => record.append({ caseId, actor, type, payload });
@@ -28,7 +30,16 @@ function lastTransition(record, caseId) {
 }
 
 // Fake ports. The code port finishes each phase by reading the case's last transition.
-function fakePorts(record, { plan = [{ id: 'w1', objective: 'first' }, { id: 'w2', objective: 'second' }], selfCheckPasses = true, merges = true } = {}) {
+// Propose replies are envelopes (spec 7.3). The graph holds every file and the ontology finds no contradiction.
+// The gauge seam (U6) blocks every fill that has a gauge criterion, so these replies never write.
+function fakePorts(record, {
+  plan = [
+    { id: 'w1', objective: 'first', files: [], dependsOn: [], covers: [] },
+    { id: 'w2', objective: 'second', files: [], dependsOn: [], covers: [] },
+  ],
+  selfCheckPasses = true,
+  merges = true,
+} = {}) {
   const calls = { triage: 0, propose: 0, code: 0 };
   return {
     calls,
@@ -41,11 +52,13 @@ function fakePorts(record, { plan = [{ id: 'w1', objective: 'first' }, { id: 'w2
     propose: {
       fill: ({ step }) => {
         calls.propose += 1;
-        if (Array.isArray(step.targets)) return { event: { type: 'task.scope_recorded', payload: {} } };
-        if (step.slot === 'plan') return { value: 'plan', workItems: plan };
-        return { value: 'requirements' };
+        if (Array.isArray(step.targets)) return { kind: 'answer', body: { event: 'task.scope_recorded', payload: {} } };
+        if (step.slot === 'plan') return { kind: 'answer', body: { workItems: plan } };
+        return { kind: 'answer', body: { requirements: [{ id: 'r1', text: 'The page loads.' }] } };
       },
     },
+    graph: { hasFile: () => true },
+    ontology: { check: () => null },
     code: {
       run: ({ caseId, step }) => {
         calls.code += 1;
@@ -78,7 +91,7 @@ function setup(t, { engineOptions = {}, portOptions = {} } = {}) {
 }
 
 // Seeds a change case through plan approval with a plan of work items. Nothing advances.
-function seedPlanned(record, caseId, workItems = [{ id: 'w1', objective: 'first' }]) {
+function seedPlanned(record, caseId, workItems = [{ id: 'w1', objective: 'first', files: [], dependsOn: [], covers: [] }]) {
   seed(record, caseId, USER, 'change.created');
   seed(record, caseId, USER, 'change.accepted');
   seed(record, caseId, SYSTEM, 'evidence.slot_filled', { slot: 'requirements' });
@@ -251,5 +264,63 @@ describe('engine: write path, refusals and actor rules (spec 10.1, 10.4, 12.2)',
     const engine = createEngine({ record, ports: { triage: { choose: () => assert.fail('no triage') } } });
     engine.submit(cmd('change.created', 'c1'));
     assert.throws(() => engine.submit(cmd('change.accepted', 'c1')), TypeError);
+  });
+});
+
+describe('engine: evidence vocabulary for requirementIds (spec 9.2; U6)', () => {
+  it('evidence.slot_filled refuses requirementIds that is not an array of non-empty strings, and accepts a valid array or no key (spec 9.2)', () => {
+    const write = (requirementIds) => evidenceProblem('evidence.slot_filled', { slot: 'requirements', requirementIds });
+    assert.equal(typeof write('r1'), 'string');
+    assert.equal(typeof write(['r1', '']), 'string');
+    assert.equal(typeof write([1]), 'string');
+    assert.equal(typeof write(['r1', null]), 'string');
+    assert.equal(write(['r1', 'r2']), null);
+    assert.equal(evidenceProblem('evidence.slot_filled', { slot: 'requirements' }), null);
+  });
+
+  it('evidence.slot_filled refuses an empty requirementIds array, with a message (spec 9.2; U6)', () => {
+    const problem = evidenceProblem('evidence.slot_filled', { slot: 'requirements', requirementIds: [] });
+    assert.equal(typeof problem, 'string');
+    assert.match(problem, /requirementIds/);
+  });
+
+  it('evidence.slot_filled refuses requirementIds on any slot other than requirements (spec 9.2; U6)', () => {
+    const problem = evidenceProblem('evidence.slot_filled', { slot: 'plan', requirementIds: ['r1'] });
+    assert.equal(typeof problem, 'string');
+    assert.match(problem, /requirementIds/);
+    assert.equal(evidenceProblem('evidence.slot_filled', { slot: 'plan' }), null);
+  });
+});
+
+describe('engine: the writes of a passing answer (answerWrites; spec 9.2, 9.4, 10.2)', () => {
+  const { slots } = getSlotDefinitions();
+  const WORK_ITEM = { id: 'w1', objective: 'Add the helper', files: [], dependsOn: [], covers: [] };
+
+  it('an event_choice answer is a transition with the body event and payload (spec 10.2 bullet 8)', () => {
+    const body = { event: 'task.escalated', payload: { reason: 'stuck' } };
+    assert.deepEqual(answerWrites(slots[SCOPE], SCOPE, body), {
+      transition: { type: 'task.escalated', payload: { reason: 'stuck' } },
+    });
+  });
+
+  it('the plan answer writes evidence.plan, then evidence.slot_filled for plan, in that order (spec 9.4)', () => {
+    assert.deepEqual(answerWrites(slots.plan, 'plan', { workItems: [WORK_ITEM] }), {
+      evidence: [
+        ['evidence.plan', { workItems: [WORK_ITEM] }],
+        ['evidence.slot_filled', { slot: 'plan' }],
+      ],
+    });
+  });
+
+  it('the requirements answer writes slot_filled with the requirementIds of its two requirements (spec 9.2)', () => {
+    const body = { requirements: [{ id: 'r1', text: 'The page loads.' }, { id: 'r2', text: 'The footer shows.' }] };
+    assert.deepEqual(answerWrites(slots.requirements, 'requirements', body), {
+      evidence: [['evidence.slot_filled', { slot: 'requirements', requirementIds: ['r1', 'r2'] }]],
+    });
+  });
+
+  it('a plain slot (no shipped slot has this shape, so a one-off object body) writes slot_filled with its slot name only (spec 9.4)', () => {
+    const plain = { body: { type: 'object' } };
+    assert.deepEqual(answerWrites(plain, 'other', {}), { evidence: [['evidence.slot_filled', { slot: 'other' }]] });
   });
 });

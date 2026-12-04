@@ -53,7 +53,7 @@ const PLAN_CRITERIA = [
 // One valid reply of each kind for a slot. Each request reason names a criterion of that slot.
 const REPLY_FOR = {
   plan: {
-    answer: { kind: 'answer', body: { workItems: [{ id: 'w1', objective: 'Add the helper' }] } },
+    answer: { kind: 'answer', body: { workItems: [{ id: 'w1', objective: 'Add the helper', files: [], dependsOn: [], covers: [] }] } },
     ask_user: { kind: 'ask_user', question: 'Which file holds the helper?', request_reason: { criterion_id: 'plan_verifiable', unknown: 'file name' } },
     tool_request: { kind: 'tool_request', tool: 'locate', arguments: { name: 'helper' }, request_reason: { criterion_id: 'plan_files_in_graph', unknown: 'file of the helper' } },
     not_possible: { kind: 'not_possible', reason: 'The requirements name no file.', question: 'Which file holds the helper?' },
@@ -499,8 +499,10 @@ describe('9.2 schema walker (checkBody): closed objects, required fields, min_it
   });
 });
 
-describe('10.2 bullet 7 (the plan body agrees with planProblem in src/engine.js, lines 48-58)', () => {
+describe('10.2 bullet 7 (the plan body agrees with planProblem in src/engine.js)', () => {
   // planProblem is private to engine.js, so the expected column is written by hand from its rules.
+  // planProblem checks files, dependsOn and covers too (since U6). It does not refuse an extra field: see the known
+  // divergence below.
   const PLAN_BODY = SLOT_DEFINITIONS.slots.plan.body;
   const rows = [
     ['workItems is not an array', { workItems: 'w1' }, false],
@@ -512,7 +514,11 @@ describe('10.2 bullet 7 (the plan body agrees with planProblem in src/engine.js,
     ['an item has no objective', { workItems: [{ id: 'w1' }] }, false],
     ['two items share an id', { workItems: [{ id: 'w1', objective: 'a' }, { id: 'w1', objective: 'b' }] }, false],
     ['an empty array', { workItems: [] }, true],
-    ['one valid item', { workItems: [{ id: 'w1', objective: 'a' }] }, true],
+    ['an item has no files', { workItems: [{ id: 'w1', objective: 'a', dependsOn: [], covers: [] }] }, false],
+    ['an item has no dependsOn', { workItems: [{ id: 'w1', objective: 'a', files: [], covers: [] }] }, false],
+    ['an item has no covers', { workItems: [{ id: 'w1', objective: 'a', files: [], dependsOn: [] }] }, false],
+    ['an item with three empty arrays', { workItems: [{ id: 'w1', objective: 'a', files: [], dependsOn: [], covers: [] }] }, true],
+    ['one valid item', { workItems: [{ id: 'w1', objective: 'a', files: ['src/a.js'], dependsOn: [], covers: ['r1'] }] }, true],
   ];
   for (const [label, value, expected] of rows) {
     it(`${label}: checkBody agrees (${expected ? 'pass' : 'fail'})`, () => {
@@ -522,5 +528,56 @@ describe('10.2 bullet 7 (the plan body agrees with planProblem in src/engine.js,
 
   it('KNOWN DIVERGENCE (closed objects, recorded in the PR): an item with an extra field is refused by the walker and accepted by planProblem', () => {
     assert.equal(checkBody(PLAN_BODY, { workItems: [{ id: 'w1', objective: 'a', extra: 1 }] }).ok, false);
+  });
+
+  it('an item with an extra field is refused even when it has the three new keys', () => {
+    const item = { id: 'w1', objective: 'a', files: [], dependsOn: [], covers: [], extra: 1 };
+    assert.equal(checkBody(PLAN_BODY, { workItems: [item] }).ok, false);
+  });
+});
+
+describe('plan work item fields: files, dependsOn and covers are required arrays of non-empty strings', () => {
+  const PLAN_BODY = SLOT_DEFINITIONS.slots.plan.body;
+  const KEYS = ['files', 'dependsOn', 'covers'];
+  const WORK_ITEM = { id: 'w1', objective: 'Add the helper', files: ['src/helper.js'], dependsOn: [], covers: ['r1'] };
+  const withItem = (over) => ({ workItems: [{ ...WORK_ITEM, ...over }] });
+  const answerWith = (body) => ({ kind: 'answer', body });
+
+  it('each field is a required array of non-empty strings, with no min_items and no unique_by', () => {
+    const fields = PLAN_BODY.fields.workItems.items.fields;
+    for (const key of KEYS) {
+      assert.deepEqual(fields[key], { type: 'array', required: true, items: { type: 'non_empty_string' } }, key);
+    }
+  });
+
+  for (const key of KEYS) {
+    it(`a work item without ${key} is refused by checkBody and by readEnvelope`, () => {
+      const body = { workItems: [drop(WORK_ITEM, key)] };
+      const r = checkBody(PLAN_BODY, body);
+      assert.equal(r.ok, false);
+      assert.ok(r.problems.includes(`value.workItems[0].${key}: is required`), r.problems.join('; '));
+      const e = readEnvelope(answerWith(body), planSlot());
+      assert.equal(e.ok, false);
+      assert.ok(e.problems.includes(`reply.body.workItems[0].${key}: is required`), e.problems.join('; '));
+    });
+  }
+
+  it('an entry that is not a non-empty string is refused in each field, and a field that is not an array is refused', () => {
+    for (const key of KEYS) {
+      for (const bad of [[''], [3], [null], 'src/helper.js']) {
+        assert.equal(checkBody(PLAN_BODY, withItem({ [key]: bad })).ok, false, `${key} ${JSON.stringify(bad)}`);
+      }
+    }
+  });
+
+  it('empty arrays for all three are accepted, by checkBody and by readEnvelope', () => {
+    const empty = withItem({ files: [], dependsOn: [], covers: [] });
+    assert.equal(checkBody(PLAN_BODY, empty).ok, true);
+    assert.equal(readEnvelope(answerWith(empty), planSlot()).ok, true);
+  });
+
+  it('non-empty lists of strings are accepted in each field', () => {
+    const full = withItem({ files: ['a.js', 'b.js'], dependsOn: ['w0'], covers: ['r1', 'r2'] });
+    assert.equal(checkBody(PLAN_BODY, full).ok, true);
   });
 });
