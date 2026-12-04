@@ -12,6 +12,8 @@ export const QUOTE_NOT_IN_ANSWER = 'the quote is not in the answer';
 export const NO_REASON = 'no reason was given';
 
 const nonEmpty = (v) => typeof v === 'string' && v.length > 0;
+// A quote or a reason of only spaces counts as empty (owner's parent decision, U8): it gives no quote and no reason.
+const hasText = (v) => typeof v === 'string' && v.trim().length > 0;
 
 // True only for objects made by a literal, Object.create(null) or JSON.parse.
 const isPlainObject = (v) => {
@@ -32,7 +34,7 @@ export function answerStringsOf(value) {
 // Reads one raw gauge reply against the answer's strings. An unreadable reply returns { ok: false, problems }. A
 // readable reply returns { ok: true, verdict, reason, quote, downgrade, rawVerdict }:
 //  - verdict is Yes, No or Not sure after any downgrade. A Yes or No with no quote, with a quote that is not in the
-//    answer, or (for No) with no reason is downgraded to Not sure, and downgrade says why. Not sure is never a pass.
+//    answer, or with no reason is downgraded to Not sure, and downgrade says why. Not sure is never a pass.
 //  - quote is the quote when it is usable, or null.
 //  - reason is never empty: a downgrade or a Not sure with no reason gets a fixed reason text.
 //  - rawVerdict is the verdict the model gave, before any downgrade.
@@ -50,15 +52,15 @@ export function readGaugeVerdict(raw, answerStrings) {
 
   const rawVerdict = raw.verdict;
   const quoteGiven = raw.quote ?? '';
-  const quoteUsable = nonEmpty(quoteGiven) && answerStrings.some((s) => s.includes(quoteGiven));
+  const quoteUsable = hasText(quoteGiven) && answerStrings.some((s) => s.includes(quoteGiven));
   let downgrade = null;
   if (rawVerdict !== 'Not sure') {
-    if (!nonEmpty(quoteGiven)) downgrade = NO_QUOTE;
+    if (!hasText(quoteGiven)) downgrade = NO_QUOTE;
     else if (!quoteUsable) downgrade = QUOTE_NOT_IN_ANSWER;
-    else if (rawVerdict === 'No' && !nonEmpty(raw.reason)) downgrade = NO_REASON;
+    else if (!hasText(raw.reason)) downgrade = NO_REASON;
   }
   const verdict = downgrade === null ? rawVerdict : 'Not sure';
-  const reason = nonEmpty(raw.reason) ? raw.reason : (downgrade ?? NO_REASON);
+  const reason = hasText(raw.reason) ? raw.reason : (downgrade ?? NO_REASON);
   return {
     ok: true,
     verdict,
