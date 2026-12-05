@@ -43,10 +43,12 @@ function fakePorts(record, {
   const calls = { triage: 0, propose: 0, code: 0 };
   return {
     calls,
+    // The gauge model is the triage model here (U11a): a tie reply must name it. The propose model must differ from it.
+    models: { propose: 'fake-propose', gauge: 'fake-gauge' },
     triage: {
       choose: ({ candidates }) => {
         calls.triage += 1;
-        return { model: 'fake-triage', choice: candidates[0] };
+        return { model: 'fake-gauge', choice: candidates[0] };
       },
     },
     propose: {
@@ -130,7 +132,7 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
     assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call']);
     const call = result.events[1].payload;
     assert.equal(call.role, 'triage');
-    assert.equal(call.model, 'fake-triage');
+    assert.equal(call.model, 'fake-gauge');
     assert.deepEqual(call.output, { action: 'ask_user', target: 'change.accepted', slot: null });
     assert.deepEqual(call.result, { ok: true });
     assert.equal(result.outcome.status, 'waiting');
@@ -146,7 +148,7 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
       triage: {
         choose: () => {
           asked += 1;
-          return { model: 'fake-triage', choice: { action: 'ask_user', target: 'change.duplicate' } };
+          return { model: 'fake-gauge', choice: { action: 'ask_user', target: 'change.duplicate' } };
         },
       },
     };
@@ -158,6 +160,77 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
     assert.deepEqual(result.events[1].payload.result, { ok: false, reason: 'not an offered step' });
     assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'triage answer not a legal step' });
     assert.equal(record.byCase('c1').length, 2);
+  });
+
+  // U11a (spec 10.2 bullets 11 and 12; parent ruling). The tie path checks the reply's model like the interpret path. Nothing throws
+  // on this path: a refused reply is recorded with ok false, the case is blocked, no step is applied and no state changes.
+  function tieWith(t, triage, { models = true } = {}) {
+    const record = openEventRecord(tmpDir(t));
+    const ports = { ...fakePorts(record), triage };
+    if (!models) delete ports.models;
+    const engine = createEngine({ record, ports, legalStepsOf: tieRules });
+    return { record, engine, result: engine.submit(cmd('change.created', 'c1')) };
+  }
+  const REFUSED = 'the reply did not come from the triage model';
+
+  it('a tie reply that names the propose model is refused: recorded with ok false, the case blocked, no step applied, the state stays Intake (spec 10.2 bullet 11)', (t) => {
+    const reply = { model: 'fake-propose', choice: TIE[0] };
+    const { record, engine, result } = tieWith(t, { choose: () => reply });
+    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call']);
+    const call = result.events[1].payload;
+    assert.equal(call.model, 'fake-propose');
+    assert.deepEqual(call.output, { raw: JSON.stringify(reply), truncated: false });
+    assert.deepEqual(call.result, { ok: false, reason: REFUSED });
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: REFUSED });
+    assert.equal(engine.state('c1').state, 'Intake');
+    assert.equal(record.byCase('c1').length, 2);
+  });
+
+  it('a tie reply from a model that is neither gauge nor propose is refused the same way, even though it names an offered step (spec 10.2 bullet 11)', (t) => {
+    const reply = { model: 'other-model', choice: TIE[0] };
+    const { record, engine, result } = tieWith(t, { choose: () => reply });
+    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call']);
+    assert.equal(result.events[1].payload.model, 'other-model');
+    assert.deepEqual(result.events[1].payload.result, { ok: false, reason: REFUSED });
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: REFUSED });
+    assert.equal(engine.state('c1').state, 'Intake');
+    assert.equal(record.byCase('c1').length, 2);
+  });
+
+  it('a tie reply with no model name is recorded with the gauge model as its name, a bounded raw copy and ok false, and the case is blocked (spec 10.2 bullet 12; parent ruling)', (t) => {
+    const reply = { choice: TIE[0] };
+    const { result } = tieWith(t, { choose: () => reply });
+    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call']);
+    const call = result.events[1].payload;
+    assert.equal(call.model, 'fake-gauge');
+    assert.deepEqual(call.output, { raw: JSON.stringify(reply), truncated: false });
+    assert.deepEqual(call.result, { ok: false, reason: REFUSED });
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: REFUSED });
+  });
+
+  it('a tie reply that is null is recorded with the raw copy null and ok false, and the case is blocked; no throw (parent ruling)', (t) => {
+    const { result } = tieWith(t, { choose: () => null });
+    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call']);
+    const call = result.events[1].payload;
+    assert.equal(call.model, 'fake-gauge');
+    assert.deepEqual(call.output, { raw: 'null', truncated: false });
+    assert.deepEqual(call.result, { ok: false, reason: REFUSED });
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: REFUSED });
+  });
+
+  it('with ports.models not configured, a tie is blocked with "the triage port or model is not configured": no triage call, no model_call, no step (spec 10.2 bullet 11; interpret path rule)', (t) => {
+    let asked = 0;
+    const { record, result } = tieWith(t, { choose: () => { asked += 1; return { model: 'fake-gauge', choice: TIE[0] }; } }, { models: false });
+    assert.equal(asked, 0);
+    assert.deepEqual(typesOf(result.events), ['change.created']);
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'the triage port or model is not configured' });
+    assert.equal(record.byCase('c1').length, 1);
+  });
+
+  it('a triage port with no choose method gives the same blocked outcome with no throw (interpret path rule)', (t) => {
+    const { result } = tieWith(t, {});
+    assert.deepEqual(typesOf(result.events), ['change.created']);
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'the triage port or model is not configured' });
   });
 
   it('same log and facts give the same steps on a fresh engine on the same directory (spec 10.2 bullet 2; spec 12 decision 3)', (t) => {

@@ -14,6 +14,9 @@
 // (c) A port that returns malformed output throws TypeError before that entry is written. Earlier
 //     writes in the same step may stay on disk: an evidence.attempt means an attempt started, and
 //     the case state does not change. The step runs again, so the port must be safe to repeat.
+//     This limit applies to the propose and code ports. The tie path (chooseByTriage, U11a) never throws (parent ruling, widening
+//     U11 item 4): a reply that is not an object, has no non-empty model name, or names another model is recorded with result ok false
+//     and a bounded raw copy, and the case is blocked. A triage port or model that is not configured blocks with no call.
 // (d) RESOLVED in U10. change.plan_approved and change.requirements_approved are guarded by slotFilled === true
 //     (case-state.js). After a re-entry into Plan, the old plan's work items are no longer released again, because
 //     the plan must be filled again first. An amendment or a rejection clears slotFilled too (engine.js factsOf).
@@ -81,8 +84,9 @@
 //     Answer command refuses an interpret question. Free text is accepted while an interpret question waits; its reply answers it.
 //     Only a question of the current state entry counts (waitingRequestOf). A structured command closes a waiting question first (r),
 //     so an earlier question does not normally survive a state change.
-// (p) The text of a model call is stored inline, as for the gauge (owner item e). The tie path (chooseByTriage) keeps its
-//     weaker model check (non-empty model only). It is a follow-up, not changed here.
+// (p) The text of a model call is stored inline, as for the gauge (owner item e). The tie path (chooseByTriage) uses the same
+//     model check as the interpret path (U11a; spec 10.2 bullet 11): the reply must be an object whose model is ports.models.gauge
+//     and not ports.models.propose. A reply that fails it is recorded with result ok false and blocks the case, with no step applied.
 // (q) When an interpret question waits and the reply maps to an amendment, the amendment text is that reply, not the text the
 //     question asked about. The user's change content can be lost (review finding 2). The test pins this. Owner or parent decision.
 // (r) A structured command that reaches submit (Answer, Amend, Reject, or any transition such as an approval, a withdrawal or an
@@ -119,6 +123,11 @@ export const INTERPRET_QUESTION_LIMIT = 2;
 // marked truncated. The longest model name kept from a triage reply is MODEL_NAME_LIMIT characters.
 export const RAW_REPLY_LIMIT = 2000;
 export const MODEL_NAME_LIMIT = 200;
+
+// Reasons for a triage call that is refused (U11a). The interpret path and the tie path share the first two.
+const TRIAGE_NOT_CONFIGURED = 'the triage port or model is not configured';
+const TRIAGE_FOREIGN_REPLY = 'the reply did not come from the triage model';
+const TRIAGE_NOT_OFFERED = 'triage answer not a legal step';
 
 const STEP_BUDGET = 200;
 const SYSTEM = Object.freeze({ kind: 'system' });
@@ -855,31 +864,49 @@ export function createEngine({
 
   const stopIfRefused = (caseId, result) => (result.ok ? null : blocked(caseId, result.reason));
 
-  // Asks the triage role to choose on a tie. Returns the offered step it chose, or null.
+  // The model check (U11a; spec 10.2 bullet 11). Both model ids must be non-empty. A reply is from the triage model only when it is an
+  // object whose model is ports.models.gauge and not ports.models.propose. The interpret path and the tie path both use it.
+  const modelsConfigured = () => nonEmpty(ports?.models?.propose) && nonEmpty(ports?.models?.gauge);
+  const fromTriageModel = (reply) => reply !== null && typeof reply === 'object' && modelsConfigured() &&
+    reply.model === ports.models.gauge && reply.model !== ports.models.propose;
+  // The tie path is configured when it has the choose method and both model ids. A missing part blocks with no call (U11a).
+  const tieConfigured = () => typeof ports?.triage?.choose === 'function' && modelsConfigured();
+
+  // Asks the triage role to choose on a tie (spec 6, 10.2 bullets 4, 11 and 12). Returns { step } with the offered step it chose, or
+  // { blocked } with the reason the case stops. Nothing throws here (U11a): a reply from another model, or one that is not an object or
+  // has no model name, is recorded with ok false and blocks the case. An unconfigured triage port or model makes no call and no record.
   function chooseByTriage(run, caseId, candidates) {
+    if (!tieConfigured()) return { blocked: TRIAGE_NOT_CONFIGURED };
     const answer = callPort(ports, 'triage', 'choose', { caseId, candidates });
-    if (answer === null || typeof answer !== 'object' || !nonEmpty(answer.model)) {
-      throw new TypeError('triage port must return { model, choice } with a model name');
-    }
     const offered = candidates.map(shape);
+    if (!fromTriageModel(answer)) {
+      appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
+        model: modelNameOf(answer, ports.models.gauge),
+        input: offered,
+        output: boundedRawOf(answer),
+        result: { ok: false, reason: TRIAGE_FOREIGN_REPLY },
+      }), false);
+      return { blocked: TRIAGE_FOREIGN_REPLY };
+    }
+    const model = modelNameOf(answer, ports.models.gauge);
     const chosen = answer.choice !== null && typeof answer.choice === 'object' ? shape(answer.choice) : null;
     const index = chosen === null ? -1 : candidates.findIndex((s) => isDeepStrictEqual(shape(s), chosen));
     if (index === -1) {
       appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
-        model: answer.model,
+        model,
         input: offered,
         output: null,
         result: { ok: false, reason: 'not an offered step' },
       }), false);
-      return null;
+      return { blocked: TRIAGE_NOT_OFFERED };
     }
     appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
-      model: answer.model,
+      model,
       input: offered,
       output: offered[index],
       result: { ok: true },
     }), false);
-    return candidates[index];
+    return { step: candidates[index] };
   }
 
   function releaseWorkItem(run, caseId) {
@@ -1227,11 +1254,12 @@ export function createEngine({
         run.outcomes.set(caseId, blocked(caseId, blockReason(state, facts) ?? 'no legal step'));
         continue;
       }
-      let step = sel.outcome === 'step' ? sel.step : chooseByTriage(run, caseId, sel.steps);
-      if (step === null) {
-        run.outcomes.set(caseId, blocked(caseId, 'triage answer not a legal step'));
+      const pick = sel.outcome === 'step' ? { step: sel.step } : chooseByTriage(run, caseId, sel.steps);
+      if (pick.blocked !== undefined) {
+        run.outcomes.set(caseId, blocked(caseId, pick.blocked));
         continue;
       }
+      const step = pick.step;
       if (step.action === 'ask_user' || step.action === 'ask_approval') {
         run.outcomes.set(caseId, { status: 'waiting', caseId, step });
         continue;
@@ -1305,8 +1333,7 @@ export function createEngine({
   }
 
   // The triage port is configured when it has the interpret method and both model ids. A missing part refuses, with no call.
-  const triageConfigured = () => typeof ports?.triage?.interpret === 'function' &&
-    nonEmpty(ports?.models?.propose) && nonEmpty(ports?.models?.gauge);
+  const triageConfigured = () => typeof ports?.triage?.interpret === 'function' && modelsConfigured();
 
   // Asks the user one question (U11; spec 6, 10.4 bullet 5). A waiting interpret question is not asked again: its id comes back with
   // no new record. Otherwise the question counts against its slot's user_questions, or, in a state with no slot, against
@@ -1371,14 +1398,12 @@ export function createEngine({
     // No event can come from free text in this state (Verify, Execute, or Define with no filled slot). No model call, no question.
     const closed = closedEventsFor({ state: view.state.state, slotFilled: view.facts.slotFilled });
     if (closed.length === 0) return { ok: false, reason: NO_ACTION_TEXT };
-    if (!triageConfigured()) return { ok: false, reason: 'the triage port or model is not configured' };
+    if (!triageConfigured()) return { ok: false, reason: TRIAGE_NOT_CONFIGURED };
     const waiting = waitingRequestOf(view, 'interpret');
     const reply = callPort(ports, 'triage', 'interpret', {
       caseId, text, events: closed, question: waiting === null ? null : QUESTION_TEXT,
     });
-    const read = reply !== null && typeof reply === 'object' && reply.model === ports.models.gauge
-      ? parseInterpretation(reply, closed)
-      : { ok: false, reason: 'the reply did not come from the triage model' };
+    const read = fromTriageModel(reply) ? parseInterpretation(reply, closed) : { ok: false, reason: TRIAGE_FOREIGN_REPLY };
     const run = newRun();
     // Every triage call is recorded with its validation result (spec 10.2 bullet 12). The input is what the port received; the
     // text is stored inline, as for the gauge (owner item e). Dropped types are counted, not stored, so their length is not kept.
