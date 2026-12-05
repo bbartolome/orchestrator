@@ -246,7 +246,7 @@ describe('engine: write path, refusals and actor rules (spec 10.1, 10.4, 12.2)',
     const { record, engine } = setup(t);
     assert.deepEqual(engine.submit({ ...cmd('change.created', 'c1'), text: 'please start' }), {
       ok: false,
-      reason: 'free text is handled by U11',
+      reason: 'free text goes through submitText (U11), never through submit',
     });
     assert.deepEqual(engine.submit(cmd('evidence.scope', 'c1', SYSTEM, { outOfScope: true })), {
       ok: false,
