@@ -135,7 +135,7 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
     assert.equal(call.role, 'triage');
     assert.equal(call.model, 'fake-gauge');
     assert.deepEqual(call.output, { action: 'ask_user', target: 'change.accepted', slot: null });
-    assert.deepEqual(call.result, { ok: true });
+    assert.deepEqual(call.result, { ok: true, reason: null });
     assert.equal(result.outcome.status, 'waiting');
     assert.equal(result.outcome.step.target, 'change.accepted');
   });

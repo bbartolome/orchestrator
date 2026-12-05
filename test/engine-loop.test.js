@@ -495,7 +495,7 @@ describe('engine loop: release gate and port output (spec 7.4, 10.2, 10.4)', () 
       caseId: 'c1',
       reason: 'gauge port not configured: plan_verifiable',
     });
-    assert.deepEqual(typesOf(result.events), ['change.requirements_approved']);
+    assert.deepEqual(typesOf(result.events), ['change.requirements_approved', 'evidence.model_call']);
     assert.equal(countOf(record, 'c1', 'evidence.plan'), 0);
     assert.equal(countPlanSlots(record, 'c1'), 0);
     assert.equal(engine.state('c1').state, 'Plan');
@@ -629,8 +629,8 @@ describe('engine loop: propose envelopes (spec 7.3, 10.2 bullet 8, 10.3)', () =>
       () => engine.submit(cmd('change.accepted', 'c1')),
       (err) => err instanceof TypeError && /reply\.kind/.test(err.message),
     );
-    // The command's own event is written before the reply is read. The reply writes nothing.
-    assert.deepEqual(typesOf(record.all().slice(before)), ['change.accepted']);
+    // The command's own event is written before the reply is read. The reply writes only its model_call record (U18; spec 10.2 bullet 12).
+    assert.deepEqual(typesOf(record.all().slice(before)), ['change.accepted', 'evidence.model_call']);
   });
 
   for (const [kind, reply] of Object.entries(NON_ANSWERS)) {
@@ -647,8 +647,8 @@ describe('engine loop: propose envelopes (spec 7.3, 10.2 bullet 8, 10.3)', () =>
       assert.equal(waiting.ok, true);
       assert.equal(waiting.outcome.status, 'waiting');
       assert.equal(waiting.outcome.envelope.kind, kind);
-      assert.deepEqual(typesOf(waiting.events), ['change.requirements_approved']);
-      assert.equal(record.all().length, before + 1);
+      assert.deepEqual(typesOf(waiting.events), ['change.requirements_approved', 'evidence.model_call']);
+      assert.equal(record.all().length, before + 2);
       assert.equal(fillArgs.length, 1);
       assert.equal(engine.state('c1').state, 'Plan');
 
@@ -679,8 +679,8 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
       caseId: 'c1',
       reason: 'gauge port not configured: requirements_testable',
     });
-    assert.deepEqual(typesOf(result.events), ['change.accepted']);
-    assert.equal(record.all().length, before + 1);
+    assert.deepEqual(typesOf(result.events), ['change.accepted', 'evidence.model_call']);
+    assert.equal(record.all().length, before + 2);
     assert.equal(ports.calls.propose, 1);
   });
 
@@ -696,8 +696,8 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
       caseId: 'k1',
       reason: 'gauge port not configured: scope_reason_from_case_file',
     });
-    assert.deepEqual(typesOf(result.events), ['task.created']);
-    assert.equal(record.all().length, before + 1);
+    assert.deepEqual(typesOf(result.events), ['task.created', 'evidence.model_call']);
+    assert.equal(record.all().length, before + 2);
     assert.equal(ports.calls.propose, 1);
   });
 
@@ -714,8 +714,8 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
       caseId: 'c1',
       reason: 'gauge port not configured: plan_verifiable',
     });
-    assert.deepEqual(typesOf(result.events), ['change.requirements_approved']);
-    assert.equal(record.all().length, before + 1);
+    assert.deepEqual(typesOf(result.events), ['change.requirements_approved', 'evidence.model_call']);
+    assert.equal(record.all().length, before + 2);
     assert.equal(fillArgs.length, 1);
     assert.equal(fillArgs[0].coach, undefined);
   });
@@ -745,8 +745,10 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     };
     assert.deepEqual(fillArgs[1].coach, coach);
     // U8: each examined answer is recorded as evidence.slot_attempt. Nothing else is written: no plan, no slot_filled.
-    assert.deepEqual(typesOf(result.events), ['change.requirements_approved', 'evidence.slot_attempt', 'evidence.slot_attempt']);
-    assert.equal(record.all().length, before + 3);
+    assert.deepEqual(typesOf(result.events), [
+      'change.requirements_approved', 'evidence.model_call', 'evidence.slot_attempt', 'evidence.model_call', 'evidence.slot_attempt',
+    ]);
+    assert.equal(record.all().length, before + 5);
   });
 
   it('plan coach: with a missing file (priority 1) and a cycle (priority 3) at once, the file is coached first, then the cycle once the file is fixed (spec 10.3 bullet 3)', (t) => {
@@ -830,7 +832,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
         () => engine.submit(cmd('change.requirements_approved', 'c1')),
         (err) => err instanceof TypeError && /graph port hasFile must return a boolean/.test(err.message),
       );
-      assert.deepEqual(typesOf(record.all().slice(before)), ['change.requirements_approved']);
+      assert.deepEqual(typesOf(record.all().slice(before)), ['change.requirements_approved', 'evidence.model_call']);
       assert.equal(countOf(record, 'c1', 'evidence.plan'), 0);
       assert.equal(fillArgs.length, 1);
     });
@@ -908,7 +910,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
         () => engine.submit(cmd('change.requirements_approved', 'c1')),
         (err) => err instanceof TypeError && /ontology port check must return null or a non-empty string/.test(err.message),
       );
-      assert.deepEqual(typesOf(record.all().slice(before)), ['change.requirements_approved']);
+      assert.deepEqual(typesOf(record.all().slice(before)), ['change.requirements_approved', 'evidence.model_call']);
       assert.equal(countOf(record, 'c1', 'evidence.plan'), 0);
       assert.equal(fillArgs.length, 1);
     });
@@ -920,7 +922,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     });
     const before = record.all().length;
     assert.throws(() => engine.submit(cmd('change.requirements_approved', 'c1')), { name: 'Error', message: 'boom' });
-    assert.deepEqual(typesOf(record.all().slice(before)), ['change.requirements_approved']);
+    assert.deepEqual(typesOf(record.all().slice(before)), ['change.requirements_approved', 'evidence.model_call']);
   });
 
   it('a blocked criterion beats a failing higher-priority one: the missing file is not coached, and the fill is called once (spec 10.3 bullet 3)', (t) => {
@@ -1001,8 +1003,9 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
     ]);
     assert.equal(ports.calls.gauge, 1);
     const calls = modelCalls(record, 'c1');
-    assert.equal(calls.length, 1);
-    assert.deepEqual(calls[0].payload, {
+    // The propose call is recorded first (U18), so the gauge call is the second record.
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1].payload, {
       role: 'triage',
       model: 'fake-gauge',
       input: {
@@ -1058,7 +1061,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
     assert.equal(fillArgs[1].coach.criterionId, 'requirements_testable');
     assert.equal(fillArgs[1].coach.text, NOT_SURE_TEXT('the wording is unclear'));
     assert.equal(countOf(record, 'c1', 'evidence.slot_filled'), 0);
-    assert.equal(modelCalls(record, 'c1').length, 2);
+    assert.equal(modelCalls(record, 'c1').length, 4);
   });
 
   it('Not sure, then Yes on the retry: the answer is written (Not sure never passes; it only waits for a new answer)', (t) => {
@@ -1086,7 +1089,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
     seed(record, 'c1', USER, 'change.created');
     engine.submit(cmd('change.accepted', 'c1'));
     assert.equal(fillArgs[1].coach.text, NOT_SURE_TEXT('fine'));
-    const first = modelCalls(record, 'c1')[0].payload;
+    const first = modelCalls(record, 'c1')[1].payload;
     assert.deepEqual(first.output, { verdict: 'Yes', reason: 'fine', quote: null });
     assert.deepEqual(first.result, { ok: false, reason: 'no quote from the answer was given' });
   });
@@ -1104,7 +1107,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
     seed(record, 'c1', USER, 'change.created');
     engine.submit(cmd('change.accepted', 'c1'));
     assert.equal(fillArgs[1].coach.text, NOT_SURE_TEXT('it names no test'));
-    assert.deepEqual(modelCalls(record, 'c1')[0].payload.result, { ok: false, reason: 'the quote is not in the answer' });
+    assert.deepEqual(modelCalls(record, 'c1')[1].payload.result, { ok: false, reason: 'the quote is not in the answer' });
   });
 
   it('the gauge is asked one gauge criterion per call, in priority order, and stops at the first failure; it never sees a code criterion (spec 9.4, 10.3 bullets 4 and 5)', (t) => {
@@ -1162,13 +1165,13 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
     assert.notEqual(engine.state('k1').state, 'Understand');
   });
 
-  it('a gauge reply from a model other than the configured gauge model throws, with no write to the case', (t) => {
+  it('a gauge reply from a model other than the configured gauge model throws, with no write to the case except its model_call records (U18)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const ports = { ...fakePorts(record, { withGauge: true }), gauge: { judge: () => ({ model: 'other-model', verdict: { verdict: 'Yes', reason: 'ok', quote: 'r1' } }) } };
     const engine = createEngine({ egress: localEgress, record, ports });
     seed(record, 'c1', USER, 'change.created');
     assert.throws(() => engine.submit(cmd('change.accepted', 'c1')), /configured gauge model/);
-    assert.deepEqual(typesOf(record.byCase('c1')), ['change.created', 'change.accepted']);
+    assert.deepEqual(typesOf(record.byCase('c1')), ['change.created', 'change.accepted', 'evidence.model_call', 'evidence.model_call']);
   });
 
   it('an unreadable gauge reply throws after its model_call records ok false, and writes no slot_filled', (t) => {
@@ -1178,9 +1181,10 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
     seed(record, 'c1', USER, 'change.created');
     assert.throws(() => engine.submit(cmd('change.accepted', 'c1')), /gauge reply refused/);
     const calls = modelCalls(record, 'c1');
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].payload.result.ok, false);
-    assert.deepEqual(calls[0].payload.output, { verdict: null, reason: 'ok', quote: 'r1' });
+    // The propose call is recorded first (U18), so the gauge call is the second record.
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].payload.result.ok, false);
+    assert.deepEqual(calls[1].payload.output, { verdict: null, reason: 'ok', quote: 'r1' });
     assert.equal(countOf(record, 'c1', 'evidence.slot_filled'), 0);
   });
 
@@ -1322,7 +1326,19 @@ describe('engine loop: slot attempts, the stop, the best attempt and the code_wo
     const types = typesOf(result.events);
     const at = types.indexOf('evidence.slot_attempt');
     assert.ok(at >= 0 && at < types.indexOf('evidence.plan'), 'the attempt comes before the plan');
-    assert.deepEqual(result.events[at].payload, { slot: 'plan', outcome: 'passed', coached: null, failed: [], answer: PASSING.body });
+    assert.deepEqual(result.events[at].payload, {
+      slot: 'plan',
+      outcome: 'passed',
+      coached: null,
+      failed: [],
+      answer: PASSING.body,
+      verdicts: [
+        { criterion: 'plan_files_in_graph', check: 'plan_files_in_graph', passed: true, values: null },
+        { criterion: 'plan_criteria_covered', check: 'plan_criteria_covered', passed: true, values: null },
+        { criterion: 'plan_no_cycles', check: 'plan_no_cycles', passed: true, values: null },
+        { criterion: 'plan_ontology_consistent', check: 'plan_ontology_consistent', passed: true, values: null },
+      ],
+    });
   });
 
   it('the best attempt is the one with the fewest failed criteria, not the latest; the stop gives it with its failed list (spec 10.3 bullet 13; U8)', (t) => {
