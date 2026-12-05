@@ -37,16 +37,30 @@ const NO_OPEN = (f) => f.openChildren === 0;
 const TABLE = {
   change: {
     'change.created': { from: ['None'], to: 'Intake' },
-    'change.accepted': { from: ['Intake'], to: 'Define' },
-    // No actor restriction here. The user approval flow is out of scope (U10). Spec 10.4 line 858 applies once that unit lands.
-    'change.requirements_approved': { from: ['Define'], to: 'Plan' },
-    // No actor restriction here. The user approval flow is out of scope (U10). Spec 10.4 line 858 applies once that unit lands.
-    'change.plan_approved': { from: ['Plan'], to: 'Execute' },
-    'change.task_escalated': { from: ['Execute'], to: 'Plan' },
-    'change.tasks_resolved': { from: ['Execute'], to: 'Verify', guard: NO_OPEN },
+    // The user decides the intake (U10; spec 5.1 lines 130 and 137, spec 10.4 bullet 1). The same actor rule as rejected and duplicate.
+    'change.accepted': { from: ['Intake'], to: 'Define', actors: ['user'] },
+    // The requirements approval (spec 10.4 bullets 2 and 3). The guard is the same as the plan guard: the slot must be filled in
+    // this entry, so no approval comes before a proposal, or after an amendment or rejection (U10).
+    'change.requirements_approved': {
+      from: ['Define'],
+      to: 'Plan',
+      actors: ['user'],
+      guard: (f) => f.slotFilled === true,
+    },
+    // The plan approval (spec 10.4 bullets 2 and 3). The plan guard (U10; closes limit (d) of engine.js): after a re-entry into Plan,
+    // the plan must be filled again before the user can approve it, so the old work items are not released again.
+    'change.plan_approved': {
+      from: ['Plan'],
+      to: 'Execute',
+      actors: ['user'],
+      guard: (f) => f.slotFilled === true,
+    },
+    'change.task_escalated': { from: ['Execute'], to: 'Plan', actors: ['system'] },
+    'change.tasks_resolved': { from: ['Execute'], to: 'Verify', actors: ['system'], guard: NO_OPEN },
     'change.criterion_unmet': {
       from: ['Verify'],
       to: 'Plan',
+      actors: ['system'],
       guard: (f) => f.acceptanceEvidence === false,
     },
     'change.outcome_accepted': {

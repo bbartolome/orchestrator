@@ -14,9 +14,31 @@
 // (c) A port that returns malformed output throws TypeError before that entry is written. Earlier
 //     writes in the same step may stay on disk: an evidence.attempt means an attempt started, and
 //     the case state does not change. The step runs again, so the port must be safe to repeat.
-// (d) An approval (change.plan_approved) has no slot guard in case-state.js, so a user can approve a
-//     plan that was not refilled after a re-entry into Plan. Then the old plan's work items are
-//     released again. U10 adds the guard.
+// (d) RESOLVED in U10. change.plan_approved and change.requirements_approved are guarded by slotFilled === true
+//     (case-state.js). After a re-entry into Plan, the old plan's work items are no longer released again, because
+//     the plan must be filled again first. An amendment or a rejection clears slotFilled too (engine.js factsOf).
+// (h) The one-question rule (spec 10.4 bullet 5) holds because a parent with an open child is blocked
+//     (legal-steps.js executeSteps returns no step while openChildren > 0). The Verify approval also needs openChildren 0
+//     (the change.outcome_accepted guard); the Define and Plan approvals rely on the state machine alone. enqueue reaches
+//     only the case that got an event and its parent, so one submit leaves at most one waiting case. A future rule that lets
+//     two cases wait at once breaks this: it must add a selector in submit and a re-queue of the waiting cases in advance,
+//     or the second question is dropped. The rule also assumes that change.task_escalated (system only, and with no open-child
+//     guard in case-state.js) is never submitted from outside the engine. commandActorProblem accepts a system actor from any
+//     caller, so a submitted change.task_escalated with a child open would put the parent in Plan with a child open, and two
+//     questions could then wait. Keep system commands internal, or add NO_OPEN to that entry. This is a pre-U10 gap, not fixed here.
+// (k) Records written before U10 are folded again on every read (applyEvent checks the actor rules). A record with a non-user
+//     change.accepted, a user or role write of change.task_escalated, change.tasks_resolved or change.criterion_unmet, or a
+//     role or system write of change.requirements_approved or change.plan_approved would now throw in viewOf, and the case
+//     could not be read. No migration exists. Such records should not exist in this repo; check an existing event store
+//     before upgrading.
+//     A test drives a parent and a child (test/approval.test.js).
+// (i) Amend and Reject (U10) are defined for the Define and Plan approval requests only. At Verify the outcome
+//     approval shows the options Approve, Amend and Reject (spec 10.4 bullet 4), but Amend and Reject are refused
+//     there, with a reason. Owner item (Navigator Q6, option D): define their meaning at Verify, or relax spec 10.4 bullet 4
+//     there. The option list of the Verify request (legal-steps.js verifySteps) is unchanged and still shows all three.
+//     Spec 10.4 bullet 4 is therefore not met at Verify until the owner decides.
+// (j) A rejection (U10) leaves the state unchanged and carries no text. The next propose call may return the same
+//     proposal, because the rejection gives the propose role no new input. Navigator decision, option C.
 // (e) A slot with gauge criteria is blocked when ports.gauge or ports.models is absent (U7; no write, no coach, no
 //     attempt). The attempts of a slot are evidence.slot_attempt events, read from the record since the entry into the
 //     state (U8). A Not sure verdict counts as a failed verdict. The U9 request paths (Ask user and Tool request) run their gates,
@@ -41,7 +63,7 @@
 //     and no spend (U9; parent ruling 3). The gate 5 refusal coach carries the gauge's free-text reason. This is gauge output
 //     carried into the coach, not yet capped or fixed (open item; U9 review).
 //     Gate 5 uses judgeGauge with the fixed necessity criterion; a stored answer enters a propose call as data (spec 10.7).
-//     The Answer command's closed-case refusal is not tested: a closed case needs the approval path (U10).
+//     The Answer command's closed-case refusal is tested in test/approval.test.js (U10, parent ruling R4).
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
@@ -69,6 +91,11 @@ const MERGE_FACTS = ['merged', 'mandatoryChecksPass', 'objectivesTested', 'inSco
 const TRANSITION_RE = /^(change|task)\./;
 // The one command type that is not a transition: the user's answer to a waiting question (U9).
 const ANSWER = 'answer';
+// The two approval commands that are not transitions (U10; spec 10.4 bullet 4). Only the user may send them, in Define and Plan.
+// They write evidence.amendment and evidence.rejection, which clear slotFilled (factsOf). The slot is derived from the state.
+const AMEND = 'amend';
+const REJECT = 'reject';
+const APPROVAL_SLOTS = Object.freeze({ Define: 'requirements', Plan: 'plan' });
 const EVIDENCE_RE = /^evidence\./;
 
 // True only for objects made by a literal, Object.create(null) or JSON.parse.
@@ -188,8 +215,29 @@ function answerProblem(p) {
 
 // The answer text alone: a non-empty string, at most ANSWER_MAX_LENGTH characters. Shared by the record and the command.
 function answerTextProblem(answer) {
-  if (typeof answer !== 'string' || answer.trim().length === 0) return 'answer must be a non-empty string';
-  if (answer.length > ANSWER_MAX_LENGTH) return `answer must be at most ${ANSWER_MAX_LENGTH} characters`;
+  return boundedTextProblem(answer, 'answer');
+}
+
+// The same check for a text, with its name in the message (U10: the amendment text uses the same cap and is never parsed).
+function boundedTextProblem(text, name) {
+  if (typeof text !== 'string' || text.trim().length === 0) return `${name} must be a non-empty string`;
+  if (text.length > ANSWER_MAX_LENGTH) return `${name} must be at most ${ANSWER_MAX_LENGTH} characters`;
+  return null;
+}
+
+// The Amend command (U10; spec 7.2 lines 245-250, 10.4 bullet 4). Only the user may send it, and its payload is closed: the text
+// alone. The text is stored as evidence.amendment and reaches the next propose call as data, the same as an answer (spec 10.7). It
+// is never parsed here: free-text interpretation is U11's.
+function amendCommandProblem(command) {
+  if (command.actor.kind !== 'user') return 'an amendment comes only from the user';
+  if (Object.keys(command.payload).length !== 1 || !Object.hasOwn(command.payload, 'text')) return 'the amend payload is exactly text';
+  return boundedTextProblem(command.payload.text, 'amendment');
+}
+
+// The Reject command (U10; spec 10.4 bullet 4). Only the user may send it, and its payload is empty. It carries no text.
+function rejectCommandProblem(command) {
+  if (command.actor.kind !== 'user') return 'a rejection comes only from the user';
+  if (Object.keys(command.payload).length !== 0) return 'the reject payload is empty';
   return null;
 }
 
@@ -207,7 +255,13 @@ function answerCommandProblem(command) {
   return answerTextProblem(command.payload.answer);
 }
 
-// The evidence vocabulary (validated on write). The engine writes all of these with a system actor.
+// The slot of an approval request must be one of the two approval slots (U10).
+const approvalSlotProblem = (p) => (Object.values(APPROVAL_SLOTS).includes(p.slot) ? null : 'slot must be requirements or plan');
+const amendmentProblem = (p) => approvalSlotProblem(p) ?? boundedTextProblem(p.text, 'amendment');
+const rejectionProblem = approvalSlotProblem;
+
+// The evidence vocabulary (validated on write). The engine writes these. Most carry the system actor. An answer, an amendment and a
+// rejection carry the user's actor, because the user made them.
 const EVIDENCE_RULES = {
   'evidence.slot_filled': (p) => {
     if (!nonEmpty(p.slot)) return 'slot must be a non-empty string';
@@ -227,6 +281,9 @@ const EVIDENCE_RULES = {
   'evidence.slot_attempt': slotAttemptProblem,
   'evidence.request': requestProblem,
   'evidence.answer': answerProblem,
+  // U10: the user's amendment of the slot's proposal (text is data, capped, never parsed) and the user's rejection of it.
+  'evidence.amendment': amendmentProblem,
+  'evidence.rejection': rejectionProblem,
   'evidence.blocker': idField('findingId'),
   'evidence.blocker_cleared': idField('findingId'),
   'evidence.model_call': (p) => (nonEmpty(p.role) && nonEmpty(p.model) ? null : 'role and model must be non-empty strings'),
@@ -283,12 +340,22 @@ function commandActorProblem(actor) {
   return 'actor kind must be user, role or system';
 }
 
+// The shape and actor of an Amend or a Reject command (U10). The case and the state are checked later, in submitApproval.
+function approvalCommandProblem(command) {
+  const actorWhy = commandActorProblem(command.actor);
+  if (actorWhy !== null) return actorWhy;
+  if (!nonEmpty(command.caseId)) return 'caseId must be a non-empty string';
+  if (!isPlainObject(command.payload)) return 'payload must be a plain object';
+  return command.type === AMEND ? amendCommandProblem(command) : rejectCommandProblem(command);
+}
+
 // Returns why a command is refused before any rule is read, or null when it is structured.
 function commandProblem(command) {
   if (!isPlainObject(command)) return 'command must be an object';
   if (Object.hasOwn(command, 'text')) return 'free text is handled by U11';
   if (!nonEmpty(command.type)) return 'command type must be a non-empty string';
   if (command.type === ANSWER) return answerCommandProblem(command);
+  if (command.type === AMEND || command.type === REJECT) return approvalCommandProblem(command);
   if (isEvidence(command.type)) return 'evidence events are written by the engine only';
   if (!isTransition(command.type)) return 'command type must be a change. or task. event';
   if (!nonEmpty(command.caseId)) return 'caseId must be a non-empty string';
@@ -352,20 +419,38 @@ function repeatedKnownOf(view, slot) {
   return false;
 }
 
-// The answers the user gave to requests of one slot since the entry into the current state (U9). Each answer is found through its
-// request record, and is data for the propose role, not an instruction (spec 10.7).
+// The answers the user gave to requests of one slot since the entry into the current state (U9), and the user's amendments of
+// the slot since that entry (U10). Each answer is found through its request record. Each answer and each amendment is data for
+// the propose role, not an instruction (spec 10.7). An amendment text is capped and never parsed, as an answer is.
 function answerContextOf(view, slot) {
   const requests = new Map(view.evidence
     .filter(({ event }) => event.type === 'evidence.request')
     .map(({ event }) => [event.payload.requestId, event.payload]));
   return view.evidence
-    .filter(({ event, index }) => event.type === 'evidence.answer' && index > view.entryIndex)
+    .filter(({ event, index }) => index > view.entryIndex && (event.type === 'evidence.answer' || event.type === 'evidence.amendment'))
     .flatMap(({ event }) => {
+      if (event.type === 'evidence.amendment') {
+        return event.payload.slot === slot ? [{ kind: 'amendment', text: event.payload.text }] : [];
+      }
       const request = requests.get(event.payload.requestId);
       return request !== undefined && request.slot === slot
         ? [{ kind: 'answer', criterion_id: request.reason.criterion_id, unknown: request.reason.unknown, answer: event.payload.answer }]
         : [];
     });
+}
+
+// Whether the slot holds a proposal the user may approve (U10; spec 10.4). A fill counts only when it is newer than the last
+// amendment or rejection of the same slot since the entry. So Amend and Reject clear the fill, and the slot is filled again before
+// the next approval.
+function slotFilledSince(evidence, entryIndex, slot) {
+  let filledAt = -1;
+  let clearedAt = -1;
+  for (const { event, index } of evidence) {
+    if (index <= entryIndex || event.payload?.slot !== slot) continue;
+    if (event.type === 'evidence.slot_filled') filledAt = index;
+    else if (event.type === 'evidence.amendment' || event.type === 'evidence.rejection') clearedAt = index;
+  }
+  return filledAt > clearedAt;
 }
 
 // Adds an answer to a fill's context once, by its criterion and unknown (U9). The answer is data, not an instruction (spec 10.7).
@@ -540,8 +625,7 @@ export function createEngine({
         blockerOpen: blockerOpen(evidence),
       };
       if (state.state === 'Define' || state.state === 'Plan') {
-        const slot = state.state === 'Define' ? 'requirements' : 'plan';
-        f.slotFilled = latestSince('evidence.slot_filled', (p) => p.slot === slot) !== undefined;
+        f.slotFilled = slotFilledSince(evidence, entryIndex, APPROVAL_SLOTS[state.state]);
       }
       if (state.state === 'Execute') {
         f.childEscalated = children.some(
@@ -1075,10 +1159,34 @@ export function createEngine({
     return { ok: true, events: run.appended, outcome };
   }
 
+  // The Amend and Reject commands (U10; spec 7.2, 10.4 bullet 4). Each answers the approval request of Define or Plan. Its record
+  // clears slotFilled (factsOf), so the case is queued, the propose role fills the slot again, and the approval of the new proposal
+  // is asked after that fill. Only a proposal that is waiting may be amended or rejected. A closed case takes neither, and Verify
+  // has no amendment or rejection yet (limit (i) in the header).
+  function submitApproval(command) {
+    const { caseId, actor, type, payload } = command;
+    const view = viewOf(snapshot(), caseId);
+    if (view.state.state === 'Closed') return { ok: false, reason: 'case is closed and must not open again' };
+    const slot = APPROVAL_SLOTS[view.state.state];
+    if (slot === undefined) return { ok: false, reason: `${type} is not defined in state ${view.state.state}` };
+    if (view.facts.slotFilled !== true) return { ok: false, reason: 'no proposal is waiting for approval' };
+    // The amendment text is data: it is stored, and it reaches the next propose call as context (answerContextOf), never parsed.
+    const [written, writtenPayload] = type === AMEND
+      ? ['evidence.amendment', { slot, text: payload.text }]
+      : ['evidence.rejection', { slot }];
+    assertEvidence(written, writtenPayload);
+    const run = newRun();
+    appendEvent(run, caseId, actor, written, writtenPayload);
+    const halted = advance(run);
+    const outcome = halted === null ? run.outcomes.get(caseId) : { status: 'stopped', reason: halted };
+    return { ok: true, events: run.appended, outcome };
+  }
+
   function submit(command) {
     const refusal = commandProblem(command);
     if (refusal !== null) return { ok: false, reason: refusal };
     if (command.type === ANSWER) return submitAnswer(command);
+    if (command.type === AMEND || command.type === REJECT) return submitApproval(command);
     const { caseId, type, payload, actor } = command;
     const snap = snapshot();
     const view = viewOf(snap, caseId, kindOf(type));

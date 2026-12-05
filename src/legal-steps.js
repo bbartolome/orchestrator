@@ -13,8 +13,9 @@
 // before its facts hold. A step has target null only in these cases, and each is an additive
 // exception to the rule above: code_work (the code role does work whose result produces the
 // facts: the tests, the merge, the handoff note), and fill_slot in Define and Plan (the propose
-// role fills the slot; it is legal only when the approval event that follows the filled slot is
-// a legal next event of the state, and that approval is asked as a separate ask_approval step).
+// role fills the slot whenever the slot is empty. The approval that follows is asked as a separate
+// ask_approval step once the slot is filled, and it is legal only when the guard of the approval
+// event holds, slotFilled === true (U10).)
 // Understand's fill_slot is not null: it lists its two candidate events in targets, because the
 // propose role records them directly.
 //
@@ -32,6 +33,7 @@
 // - Intake, Understand: none.
 // - Define: slotFilled false.
 // - Plan (every entry, including after change.task_escalated or change.criterion_unmet): slotFilled false.
+//   An amendment or a rejection of the slot (U10) makes slotFilled false again, until the slot is filled after it.
 // - Execute: childEscalated false; pendingWorkItem true when the approved plan has an unreleased work
 //   item, else false. After each release the producer recomputes pendingWorkItem and openChildren.
 // - Verify: none, so acceptanceEvidence is absent and the evidence check runs (a null-target code_work).
@@ -117,13 +119,12 @@ function changeSteps(state, f) {
   }
 }
 
-// Fill the slot, then ask the user to approve it (spec 6 lines 180-184 and spec 10.4 line 858).
-// The fill_slot step does not lead to the approval event directly: it is legal only when the
-// approval event is a legal next event of the state.
-// The approval checks below are defensive. case-state.js gives these events no guard today, so
-// they pass; they stay correct if a guard is added to the table.
+// Fill the slot, then ask the user to approve it (spec 6 lines 180-184, spec 10.4 line 858).
+// fill_slot is offered whenever the slot is empty, whether or not the approval is legal yet: the
+// approval is guarded by slotFilled === true in case-state.js, so it is not legal while the slot
+// is empty. ask_approval is offered only through keep(), so it is offered only when the guarded
+// approval is a legal next event (U10).
 function slotSteps(state, f, slot, approved) {
-  if (!eventTypesFor(state, f).includes(approved)) return [];
   if (f.slotFilled === false) return [{ action: 'fill_slot', slot, target: null }];
   if (f.slotFilled === true) {
     return keep(state, f, { action: 'ask_approval', target: approved, options: [...APPROVAL_OPTIONS] });
