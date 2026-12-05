@@ -135,11 +135,16 @@ export function createOntologyPort({ ontology = ONTOLOGY, sliceFor }) {
 // with its justification. In U13 that is HighImpactFile only (LIMIT 7). target is validated and not used: no TargetPackage facts exist.
 // Pure. Returns a frozen list of { id, class, justification }, sorted by id; the id is the repo-relative path of the file.
 export function candidates({ facts, evidence, overlay, caseState, ontology = ONTOLOGY, target }) {
-  if (target !== undefined && target !== null && (typeof target !== 'string' || target === '')) {
+  if (target !== undefined && target !== null && (typeof target !== 'string' || target.trim() === '')) {
     throw new TypeError('target is a non-empty string when given');
   }
   const items = infer({ facts, evidence, overlay, caseState, ontology })
     .filter((item) => item.p === 'isA' && item.o === 'HighImpactFile')
-    .map((item) => Object.freeze({ id: item.s.slice(FILE_PREFIX.length), class: item.o, justification: item.justification }));
+    .map((item) => {
+      // The id is the path after 'file:'. The indexer writes every File subject with that prefix (indexer.js fileNode); a subject
+      // without it would give a wrong id, so it is refused here rather than returned.
+      if (!item.s.startsWith(FILE_PREFIX)) throw new TypeError(`a File subject has no '${FILE_PREFIX}' prefix: ${item.s}`);
+      return Object.freeze({ id: item.s.slice(FILE_PREFIX.length), class: item.o, justification: item.justification });
+    });
   return Object.freeze(items);
 }

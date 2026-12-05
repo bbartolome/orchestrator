@@ -345,3 +345,26 @@ describe('candidates: the members of the evaluated candidate classes (U13 PR B; 
     assert.throws(() => candidates({ facts: hint }), TypeError);
   });
 });
+
+describe('candidates: only the HighImpactFile class is returned, and the id guard (U13 PR B)', () => {
+  it('a second evaluated class is not a candidate: only HighImpactFile members are returned', () => {
+    const LARGE = {
+      type: 'EquivalentClasses',
+      class: 'LargeFile',
+      expression: { type: 'ObjectIntersectionOf', operands: ['File', { type: 'DataSomeValuesFrom', property: 'fanIn', facet: { minExclusive: 5 } }] },
+    };
+    const ontology = { ...ONTOLOGY, classes: [...ONTOLOGY.classes, 'LargeFile'], axioms: [...ONTOLOGY.axioms, LARGE] };
+    const inferred = infer({ facts: facts(fileTriples('src/a.js', 41)), ontology });
+    assert.ok(inferred.some((item) => item.o === 'LargeFile'));
+    assert.deepStrictEqual(candidates({ facts: facts(fileTriples('src/a.js', 41)), ontology }).map((c) => c.class), ['HighImpactFile']);
+  });
+
+  it('a whitespace-only target throws TypeError', () => {
+    assert.throws(() => candidates({ facts: facts(fileTriples('src/a.js', 41)), target: '   ' }), TypeError);
+  });
+
+  it('a File subject without the file: prefix throws TypeError rather than giving a wrong id', () => {
+    const bare = facts([{ s: 'src/a.js', p: 'isA', o: 'File' }, { s: 'src/a.js', p: 'fanIn', o: 41 }]);
+    assert.throws(() => candidates({ facts: bare }), TypeError);
+  });
+});
