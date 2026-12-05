@@ -130,7 +130,7 @@ stateDiagram-v2
   Intake --> Define : accepted
   Define --> Plan : requirements approved
   Plan --> Execute : plan approved
-  Execute --> Plan : task case escalated or failed
+  Execute --> Plan : task case escalated, failed, split or abandoned
   Execute --> Verify : all task cases closed as Resolved
   Verify --> Plan : a criterion has no evidence
   Verify --> Closed : the user accepts the outcome
@@ -138,7 +138,7 @@ stateDiagram-v2
   Closed --> [*]
 ```
 
-When a task case is open, the change case is blocked. A result removes the block. A task case that closes as Split or Abandoned does not count as resolved.
+When a task case is open, the change case is blocked. A result removes the block. A task case that closes as Split or Abandoned does not count as resolved. The change case then makes a new plan.
 
 ### 5.2 Task case
 

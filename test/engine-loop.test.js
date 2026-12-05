@@ -117,6 +117,18 @@ function seedPlanned(record, caseId, workItems = [{ id: 'w1', objective: 'first'
   seed(record, caseId, SYSTEM, 'evidence.slot_filled', { slot: 'plan' });
 }
 
+// A child task case that has closed Resolved, written as the events of its happy path. Nothing advances, so the parent's next
+// step is not run. Used where a test needs a closed child that does not replan the parent (spec 5.2, spec 11).
+function seedResolvedChild(record, childId, parentId, workItemId) {
+  seed(record, childId, SYSTEM, 'task.created', { parentCaseId: parentId, workItemId });
+  seed(record, childId, PROPOSE, 'task.scope_recorded');
+  seed(record, childId, SYSTEM, 'task.change_complete');
+  seed(record, childId, SYSTEM, 'evidence.self_check', { passed: true });
+  seed(record, childId, SYSTEM, 'task.checks_passed');
+  for (const fact of MERGE_FACTS) seed(record, childId, SYSTEM, 'evidence.merge', { fact, value: true });
+  seed(record, childId, SYSTEM, 'task.merged');
+}
+
 // ---- Propose replies and scripted ports (spec 7.3, 10.2 bullet 8, 10.3) ----
 
 // An answer reply (spec 7.3).
@@ -253,6 +265,7 @@ describe('engine loop: evidence, escalation and release (spec 7.4, 10.1)', () =>
     seed(record, 'pa-k', TRIAGE, 'task.abandoned');
     assert.equal(engine.facts('pa').openChildren, 0);
     assert.equal(engine.facts('pa').childEscalated, false);
+    assert.equal(engine.facts('pa').childReplan, true);
 
     seedPlanned(record, 'pe');
     seed(record, 'pe', USER, 'change.plan_approved');
@@ -312,7 +325,7 @@ describe('engine loop: evidence, escalation and release (spec 7.4, 10.1)', () =>
     assert.deepEqual(replan.outcome, { status: 'blocked', caseId: 'c1', reason: 'open task case: 1 child case(s) open' });
   });
 
-  it('an approved plan with two work items releases two task.created events with distinct workItemIds, one at a time, and the parent reaches its outcome once both children are closed (spec 7.4; spec 5.1 line 141)', (t) => {
+  it('an approved plan with two work items releases two task.created events with distinct workItemIds, one at a time, and the parent reaches its outcome once both children are Resolved (spec 7.4; spec 5.1 line 141)', (t) => {
     const { record, engine } = setup(t);
     seedPlanned(record, 'c1', [
       { id: 'w1', objective: 'first', files: [], dependsOn: [], covers: [] },
@@ -324,17 +337,75 @@ describe('engine loop: evidence, escalation and release (spec 7.4, 10.1)', () =>
     // The change case is blocked while its child is open (spec 5.1 line 141), so w2 is not released yet.
     // The child is open in Understand, where the scope fill is blocked by the missing gauge port.
     assert.deepEqual(approved.outcome, { status: 'blocked', caseId: 'c1', reason: 'open task case: 1 child case(s) open' });
-    // Closing the first child releases the second work item in the same run.
-    const closed = engine.submit(cmd('task.abandoned', first.caseId, TRIAGE));
+    // A structured scope command takes the first child through the fake ports to Resolved. The second work item is then released
+    // in the same run.
+    const closed = engine.submit(cmd('task.scope_recorded', first.caseId, PROPOSE));
+    assert.equal(engine.state(first.caseId).closure.reason, 'Resolved');
     const [second] = closed.events.filter((e) => e.type === 'task.created');
     assert.equal(second.payload.workItemId, 'w2');
     assert.equal(second.payload.parentCaseId, 'c1');
     assert.notEqual(second.caseId, first.caseId);
     assert.deepEqual(record.all().filter((e) => e.type === 'task.created').map((e) => e.payload.workItemId), ['w1', 'w2']);
+    // While the second child is open, the parent stays in Execute with no replan.
+    assert.equal(engine.state('c1').state, 'Execute');
+    assert.equal(engine.facts('c1').childReplan, false);
     // With no open child the parent runs its evidence check, and then asks for the outcome approval.
-    engine.submit(cmd('task.abandoned', second.caseId, TRIAGE));
+    engine.submit(cmd('task.scope_recorded', second.caseId, PROPOSE));
     assert.equal(engine.state('c1').state, 'Verify');
     assert.deepEqual(engine.steps('c1').map((s) => s.target), ['change.outcome_accepted']);
+  });
+
+  // The replan of spec 5.1 line 133: a child closed as Split or Abandoned moves the parent to Plan, so the next work item of the
+  // old plan is not released. The parent's plan fill is blocked by the missing gauge port, as in the escalation tests.
+  for (const [type, reason] of [['task.abandoned', 'Abandoned'], ['task.split', 'Split']]) {
+    it(`a child closed as ${reason} moves the parent from Execute to Plan with change.task_replan, and the second work item is not released (spec 5.1 line 133; spec 7.5)`, (t) => {
+      const { record, engine } = setup(t);
+      seedPlanned(record, 'c1', [
+        { id: 'w1', objective: 'first', files: [], dependsOn: [], covers: [] },
+        { id: 'w2', objective: 'second', files: [], dependsOn: [], covers: [] },
+      ]);
+      const approved = engine.submit(cmd('change.plan_approved', 'c1'));
+      const [first] = approved.events.filter((e) => e.type === 'task.created');
+      const closed = engine.submit(cmd(type, first.caseId, TRIAGE));
+      assert.equal(engine.state(first.caseId).closure.reason, reason);
+      assert.equal(engine.state('c1').state, 'Plan');
+      assert.equal(countOf(record, 'c1', 'change.task_replan'), 1);
+      assert.equal(countOf(record, 'c1', 'change.tasks_resolved'), 0);
+      assert.equal(closed.events.some((e) => e.type === 'task.created'), false, 'w2 is not released');
+      assert.equal(record.all().filter((e) => e.type === 'task.created').length, 1);
+    });
+  }
+
+  it('a child closed Resolved does not replan the parent: childReplan is false, and the parent keeps Execute (spec 5.1 line 133; spec 5.2 line 163)', (t) => {
+    const { record, engine } = setup(t);
+    seedPlanned(record, 'c1', [
+      { id: 'w1', objective: 'first', files: [], dependsOn: [], covers: [] },
+      { id: 'w2', objective: 'second', files: [], dependsOn: [], covers: [] },
+    ]);
+    const [first] = engine.submit(cmd('change.plan_approved', 'c1')).events.filter((e) => e.type === 'task.created');
+    engine.submit(cmd('task.scope_recorded', first.caseId, PROPOSE));
+    assert.equal(engine.state(first.caseId).closure.reason, 'Resolved');
+    assert.equal(engine.facts('c1').childReplan, false);
+    assert.equal(engine.facts('c1').childEscalated, false);
+    assert.equal(countOf(record, 'c1', 'change.task_replan'), 0);
+  });
+
+  it('a replan closure from before the entry into Execute does not count: after a new plan is approved, childReplan is false and the work item is released again (spec 5.1 line 133; spec 7.5; spec 10.4 bullet 2)', (t) => {
+    const { record, engine } = setup(t);
+    seedPlanned(record, 'c1');
+    const approved = engine.submit(cmd('change.plan_approved', 'c1'));
+    const [firstChild] = approved.events.filter((e) => e.type === 'task.created');
+    engine.submit(cmd('task.abandoned', firstChild.caseId, TRIAGE));
+    assert.equal(engine.state('c1').state, 'Plan');
+    // The plan must be filled again before the user approves it (U10 plan guard). The refill is written as the propose role would write it.
+    seed(record, 'c1', SYSTEM, 'evidence.plan', { workItems: [{ id: 'w1', objective: 'first', files: [], dependsOn: [], covers: [] }] });
+    seed(record, 'c1', SYSTEM, 'evidence.slot_filled', { slot: 'plan' });
+    const replan = engine.submit(cmd('change.plan_approved', 'c1'));
+    assert.equal(replan.ok, true);
+    assert.equal(engine.state('c1').state, 'Execute');
+    assert.equal(engine.facts('c1').childReplan, false);
+    assert.deepEqual(replan.events.filter((e) => e.type === 'task.created').map((e) => e.payload.workItemId), ['w1']);
+    assert.equal(countOf(record, 'c1', 'change.task_replan'), 1);
   });
 });
 
@@ -364,11 +435,10 @@ describe('engine loop: release gate and port output (spec 7.4, 10.2, 10.4)', () 
       ok: false,
       reason: refusal,
     });
-    // Verify: the only item was released and abandoned, and the parent reached tasks_resolved.
+    // Verify: the only item was released and resolved, and the parent reached tasks_resolved.
     seedPlanned(record, 'c2');
     seed(record, 'c2', USER, 'change.plan_approved');
-    seed(record, 'k2', SYSTEM, 'task.created', { parentCaseId: 'c2', workItemId: 'w1' });
-    seed(record, 'k2', TRIAGE, 'task.abandoned');
+    seedResolvedChild(record, 'k2', 'c2', 'w1');
     seed(record, 'c2', SYSTEM, 'change.tasks_resolved');
     assert.equal(engine.state('c2').state, 'Verify');
     assert.deepEqual(engine.submit(cmd('task.created', 'k3', USER, { parentCaseId: 'c2', workItemId: 'w1' })), {
@@ -398,8 +468,8 @@ describe('engine loop: release gate and port output (spec 7.4, 10.2, 10.4)', () 
       { id: 'w2', objective: 'second', files: [], dependsOn: [], covers: [] },
     ]);
     seed(record, 'c1', USER, 'change.plan_approved');
-    seed(record, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
-    seed(record, 'k1', TRIAGE, 'task.abandoned');
+    // A Resolved child, not an abandoned one: an abandoned child replans the parent (spec 5.1 line 133), so the release is not a legal step.
+    seedResolvedChild(record, 'k1', 'c1', 'w1');
     assert.deepEqual(engine.submit(cmd('task.created', 'k9', USER, { parentCaseId: 'c1', workItemId: 'w1' })), {
       ok: false,
       reason: 'workItemId is already released under the parent case',
@@ -478,8 +548,7 @@ describe('engine loop: guards, block reasons and restart (spec 10.1, 10.8, 11)',
     const { record, engine } = setup(t);
     seedPlanned(record, 'c1');
     seed(record, 'c1', USER, 'change.plan_approved');
-    seed(record, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
-    seed(record, 'k1', TRIAGE, 'task.abandoned');
+    seedResolvedChild(record, 'k1', 'c1', 'w1');
     seed(record, 'c1', SYSTEM, 'change.tasks_resolved');
     seed(record, 'c1', SYSTEM, 'evidence.acceptance', { passed: true });
     seed(record, 'c1', SYSTEM, 'evidence.blocker', { findingId: 'f1' });

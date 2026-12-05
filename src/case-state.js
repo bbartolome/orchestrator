@@ -31,6 +31,19 @@ const factsOf = (facts) => (isPlainObject(facts) ? facts : {});
 
 const NO_OPEN = (f) => f.openChildren === 0;
 
+// Closure reason codes (spec 11). The engine reads them to tell a child's closure apart: engine.js factsOf sets
+// childEscalated for Escalated, and childReplan for Split or Abandoned. legal-steps.js reads those facts.
+export const CLOSURE_REASON = Object.freeze({
+  RESOLVED: 'Resolved',
+  REJECTED: 'Rejected',
+  DUPLICATE: 'Duplicate',
+  WITHDRAWN: 'Withdrawn',
+  NOT_FEASIBLE: 'Not feasible',
+  ESCALATED: 'Escalated',
+  SPLIT: 'Split',
+  ABANDONED: 'Abandoned',
+});
+
 // Transition table, in spec order. from: states the event may be written from. to: the
 // state after it. closes: the closure reason. actors: actor kinds allowed to write it
 // (absent means any actor). guard: a function of facts that must return true.
@@ -56,6 +69,9 @@ const TABLE = {
       guard: (f) => f.slotFilled === true,
     },
     'change.task_escalated': { from: ['Execute'], to: 'Plan', actors: ['system'] },
+    // A child closed as Split or Abandoned (spec 5.1 line 133). It has the same actor rule as task_escalated. It also has the
+    // NO_OPEN guard, so a system-only entry does not move a parent to Plan while a child is open (engine.js limit (h)).
+    'change.task_replan': { from: ['Execute'], to: 'Plan', actors: ['system'], guard: NO_OPEN },
     'change.tasks_resolved': { from: ['Execute'], to: 'Verify', actors: ['system'], guard: NO_OPEN },
     'change.criterion_unmet': {
       from: ['Verify'],
@@ -66,7 +82,7 @@ const TABLE = {
     'change.outcome_accepted': {
       from: ['Verify'],
       to: 'Closed',
-      closes: 'Resolved',
+      closes: CLOSURE_REASON.RESOLVED,
       actors: ['user'],
       guard: (f) =>
         f.acceptanceEvidence === true && f.blockerOpen === false && f.openChildren === 0,
@@ -74,14 +90,14 @@ const TABLE = {
     'change.rejected': {
       from: ['Intake'],
       to: 'Closed',
-      closes: 'Rejected',
+      closes: CLOSURE_REASON.REJECTED,
       actors: ['user'],
       guard: NO_OPEN,
     },
     'change.duplicate': {
       from: ['Intake'],
       to: 'Closed',
-      closes: 'Duplicate',
+      closes: CLOSURE_REASON.DUPLICATE,
       actors: ['user'],
       guard: NO_OPEN,
     },
@@ -89,7 +105,7 @@ const TABLE = {
     'change.withdrawn': {
       from: ['Intake', 'Define', 'Plan', 'Execute', 'Verify'],
       to: 'Closed',
-      closes: 'Withdrawn',
+      closes: CLOSURE_REASON.WITHDRAWN,
       actors: ['user'],
       guard: NO_OPEN,
     },
@@ -97,7 +113,7 @@ const TABLE = {
     'change.not_feasible': {
       from: ['Intake', 'Define', 'Plan', 'Execute', 'Verify'],
       to: 'Closed',
-      closes: 'Not feasible',
+      closes: CLOSURE_REASON.NOT_FEASIBLE,
       actors: ['user'],
       guard: NO_OPEN,
     },
@@ -119,14 +135,14 @@ const TABLE = {
     'task.retries_exhausted': {
       from: ['SelfCheck'],
       to: 'Closed',
-      closes: 'Escalated',
+      closes: CLOSURE_REASON.ESCALATED,
       actors: ['system'],
       guard: (f) => f.selfCheckPassed === false && f.retriesLeft === false,
     },
     'task.merged': {
       from: ['Integrate'],
       to: 'Closed',
-      closes: 'Resolved',
+      closes: CLOSURE_REASON.RESOLVED,
       actors: ['system'],
       guard: (f) =>
         f.merged === true && f.mandatoryChecksPass === true && f.objectivesTested === true &&
@@ -135,13 +151,13 @@ const TABLE = {
     'task.escalated': {
       from: ['Understand'],
       to: 'Closed',
-      closes: 'Escalated',
+      closes: CLOSURE_REASON.ESCALATED,
       actors: ['role', 'system'],
     },
     'task.scope_violation': {
       from: ['Implement'],
       to: 'Closed',
-      closes: 'Escalated',
+      closes: CLOSURE_REASON.ESCALATED,
       actors: ['system'],
       guard: (f) => f.outOfScope === true,
     },
@@ -149,14 +165,14 @@ const TABLE = {
     'task.split': {
       from: ['Understand', 'Implement', 'SelfCheck', 'Integrate'],
       to: 'Closed',
-      closes: 'Split',
+      closes: CLOSURE_REASON.SPLIT,
       actors: ['role', 'system'],
     },
     // Not in the spec 5.1/5.2 diagrams. Added so that every section 11 reason code is reachable (decision 3).
     'task.abandoned': {
       from: ['Understand', 'Implement', 'SelfCheck', 'Integrate'],
       to: 'Closed',
-      closes: 'Abandoned',
+      closes: CLOSURE_REASON.ABANDONED,
       actors: ['role', 'system'],
     },
   },

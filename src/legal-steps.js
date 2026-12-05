@@ -26,15 +26,15 @@
 // malformed value (neither absent nor boolean) gives no step.
 //
 // Producer contract (the inference service, U4; spec 12 decision 10). The cycle facts are
-// selfCheckPassed, retriesLeft, slotFilled, pendingWorkItem, childEscalated, acceptanceEvidence,
-// outOfScope and the six merge facts. A producer sets a cycle fact only from events since the
+// selfCheckPassed, retriesLeft, slotFilled, pendingWorkItem, childEscalated, childReplan,
+// acceptanceEvidence, outOfScope and the six merge facts. A producer sets a cycle fact only from events since the
 // case last entered its current state. On entering a state it sets these values, and it clears
 // the other cycle facts:
 // - Intake, Understand: none.
 // - Define: slotFilled false.
-// - Plan (every entry, including after change.task_escalated or change.criterion_unmet): slotFilled false.
+// - Plan (every entry, including after change.task_escalated, change.task_replan or change.criterion_unmet): slotFilled false.
 //   An amendment or a rejection of the slot (U10) makes slotFilled false again, until the slot is filled after it.
-// - Execute: childEscalated false; pendingWorkItem true when the approved plan has an unreleased work
+// - Execute: childEscalated false; childReplan false; pendingWorkItem true when the approved plan has an unreleased work
 //   item, else false. After each release the producer recomputes pendingWorkItem and openChildren.
 // - Verify: none, so acceptanceEvidence is absent and the evidence check runs (a null-target code_work).
 //   When the check ends, the producer sets acceptanceEvidence.
@@ -44,8 +44,10 @@
 // - Integrate: none, so each merge fact is absent until the integration work sets it.
 // The producer also supplies openChildren (a count) and blockerOpen (a boolean) from every entry.
 // childEscalated is true only when a child task case closes as Escalated or as failed (retries
-// exhausted, or a scope violation). Abandoned and Split do not set it. They clear the block, and
-// the producer recomputes pendingWorkItem after Split.
+// exhausted, or a scope violation). childReplan is true only when a child closes as Split or Abandoned.
+// Each is read from the closures since the entry into Execute, so an old closure does not count. An
+// escalation wins over a replan. A replan wins over a pending release, so the parent does not release
+// the next work item of the old plan (spec 5.1 line 133, spec 7.5).
 // The rules do not check these values: they read the facts they are given.
 //
 // Four events are left to the user or to a role, so no step offers them: change.withdrawn,
@@ -137,6 +139,10 @@ function executeSteps(state, f) {
   if (!isCount(f.openChildren) || f.openChildren > 0) return [];
   if (typeof f.childEscalated !== 'boolean') return [];
   if (f.childEscalated) return keep(state, f, { action: 'record', target: 'change.task_escalated' });
+  // A child closed as Split or Abandoned makes the change case replan (spec 5.1 line 133). This comes before the
+  // pending release, so the parent does not release the next work item of the old plan.
+  if (typeof f.childReplan !== 'boolean') return [];
+  if (f.childReplan) return keep(state, f, { action: 'record', target: 'change.task_replan' });
   if (typeof f.pendingWorkItem !== 'boolean') return [];
   // Release a work item as a task case (spec 7.4 line 289). The event belongs to the new case.
   // The check below is the table entry only: the parent case id in the payload is U4's check.

@@ -38,6 +38,7 @@ const CHANGE_SPEC = {
   blockerOpen: [true, false, U],
   slotFilled: [true, false, U],
   childEscalated: [true, false, U],
+  childReplan: [true, false, U],
   pendingWorkItem: [true, false, U],
 };
 const TASK_SPEC = {
@@ -136,24 +137,44 @@ describe('5.1 change case steps (spec 6, 7.3, 7.4, 10.4)', () => {
     );
   });
 
+  it('Execute: a child closed as Split or Abandoned gives record change.task_replan, and it wins over a pending release (spec 5.1 line 133)', () => {
+    assert.deepEqual(
+      at(change('Execute'), { openChildren: 0, childEscalated: false, childReplan: true, pendingWorkItem: true }),
+      [{ action: 'record', target: 'change.task_replan' }],
+    );
+    assert.deepEqual(
+      at(change('Execute'), { openChildren: 0, childEscalated: false, childReplan: true, pendingWorkItem: false }),
+      [{ action: 'record', target: 'change.task_replan' }],
+    );
+  });
+
+  it('Execute: an escalation wins over a replan, and a replan waits while a child is open', () => {
+    assert.deepEqual(
+      at(change('Execute'), { openChildren: 0, childEscalated: true, childReplan: true, pendingWorkItem: false }),
+      [{ action: 'record', target: 'change.task_escalated' }],
+    );
+    assert.deepEqual(at(change('Execute'), { openChildren: 1, childEscalated: false, childReplan: true }), []);
+  });
+
   it('Execute: a pending work item is released as a task case (spec 7.4 line 289)', () => {
     assert.deepEqual(
-      at(change('Execute'), { openChildren: 0, childEscalated: false, pendingWorkItem: true }),
+      at(change('Execute'), { openChildren: 0, childEscalated: false, childReplan: false, pendingWorkItem: true }),
       [{ action: 'record', target: 'task.created', opens: 'task' }],
     );
   });
 
   it('Execute: nothing pending and no escalation gives record change.tasks_resolved', () => {
     assert.deepEqual(
-      at(change('Execute'), { openChildren: 0, childEscalated: false, pendingWorkItem: false }),
+      at(change('Execute'), { openChildren: 0, childEscalated: false, childReplan: false, pendingWorkItem: false }),
       [{ action: 'record', target: 'change.tasks_resolved' }],
     );
   });
 
   it('Execute: a missing flag fails closed', () => {
     assert.deepEqual(at(change('Execute'), { openChildren: 0, pendingWorkItem: false }), []);
-    assert.deepEqual(at(change('Execute'), { openChildren: 0, childEscalated: false }), []);
-    assert.deepEqual(at(change('Execute'), { childEscalated: false, pendingWorkItem: false }), []);
+    assert.deepEqual(at(change('Execute'), { openChildren: 0, childEscalated: false, pendingWorkItem: false }), []);
+    assert.deepEqual(at(change('Execute'), { openChildren: 0, childEscalated: false, childReplan: false }), []);
+    assert.deepEqual(at(change('Execute'), { childEscalated: false, childReplan: false, pendingWorkItem: false }), []);
   });
 
   it('Verify: no evidence records a criterion that is unmet; evidence with no open block asks for approval', () => {
@@ -285,6 +306,11 @@ describe('malformed fact values give no step (spec 10.2 bullet 5: fail closed)',
     assert.deepEqual(at(change('Execute'), { openChildren: '0', childEscalated: false, pendingWorkItem: false }), []);
     assert.deepEqual(at(change('Execute'), { openChildren: 0, childEscalated: 'yes', pendingWorkItem: true }), []);
     assert.deepEqual(at(change('Execute'), { openChildren: 0, childEscalated: false, pendingWorkItem: 'yes' }), []);
+    assert.deepEqual(at(change('Execute'), { openChildren: 0, childEscalated: false, childReplan: 'yes', pendingWorkItem: true }), []);
+    // A malformed childReplan does not hide a real escalation: the escalation fact decides that step (fail closed only where it is needed).
+    assert.deepEqual(at(change('Execute'), { openChildren: 0, childEscalated: true, childReplan: 'yes' }), [
+      { action: 'record', target: 'change.task_escalated' },
+    ]);
     assert.deepEqual(at(change('Define'), { slotFilled: 'yes' }), []);
     assert.deepEqual(at(change('Plan'), { slotFilled: 'yes' }), []);
     assert.deepEqual(at(change('Verify'), { acceptanceEvidence: 'yes', blockerOpen: false, openChildren: 0 }), []);
