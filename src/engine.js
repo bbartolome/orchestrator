@@ -863,7 +863,11 @@ export function createEngine({
     const slotDef = defs.slots[step.slot];
     const codeCriteria = codeCriteriaOf(slotDef);
     const gaugeCriteria = gaugeCriteriaOf(slotDef);
-    let coach = null;
+    // Two coaches (U9; spec 10.3 bullet 9). The attempt coach is the coach of the last failed answer. The refusal coach is the coach of
+    // the last refused request. A refusal is shown first. A known or a sent request clears only the refusal coach, so the attempt
+    // coach of an earlier failed answer still reaches the propose role.
+    let attemptCoach = null;
+    let refusalCoach = null;
     // The context of this fill, given to each propose call as data (U9; spec 9.5, 9.6, 10.7): the answers the user gave in this
     // state, read from the record, then the known and sent results of this fill. The results of this fill are not persisted:
     // after a restart they are rebuilt only when the same request repeats and gate 4 finds it known.
@@ -879,6 +883,7 @@ export function createEngine({
         caseId, step, schema: slotDef.body, criteria: slotDef.criteria,
         ...(context.length > 0 ? { context: [...context] } : {}),
       };
+      const coach = refusalCoach ?? attemptCoach;
       const reply = callPort(ports, 'propose', 'fill', coach === null ? args : { ...args, coach });
       const read = readEnvelope(reply, slotDef, step.targets);
       if (!read.ok) throw new TypeError('propose reply refused: ' + read.problems.join('; '));
@@ -894,13 +899,13 @@ export function createEngine({
           if (done.used >= done.limit) {
             return slotStopOutcome(caseId, step.slot, slotAttemptsOf(viewOf(snapshot(), caseId), step.slot), 'requests');
           }
-          coach = { criterionId: envelope.request_reason.criterion_id, text: fillCoachText(REQUEST_REFUSED_COACH, { reason: done.reason }) };
+          refusalCoach = { criterionId: envelope.request_reason.criterion_id, text: fillCoachText(REQUEST_REFUSED_COACH, { reason: done.reason }) };
           continue;
         }
         // A known or a sent result goes to the next propose call as data, and the request is not a failure.
         if (envelope.kind === 'ask_user') addAnswer(context, envelope, done.known);
         else context.push({ kind: 'tool_result', tool: envelope.tool, arguments: envelope.arguments, result: done.status === 'known' ? done.known : done.tool_result });
-        coach = null;
+        refusalCoach = null;
         continue;
       }
       if (envelope.kind !== 'answer') return { status: 'waiting', caseId, step, envelope };
@@ -941,7 +946,9 @@ export function createEngine({
       appendSlotAttempt(run, caseId, {
         slot: step.slot, outcome: 'failed', coached: examined.coached, failed: examined.failed, answer: envelope.body,
       });
-      coach = { criterionId: examined.coached, text: examined.text };
+      // The refusal coach, if any, was shown to the call that gave this answer, so it is spent here.
+      attemptCoach = { criterionId: examined.coached, text: examined.text };
+      refusalCoach = null;
     }
   }
 

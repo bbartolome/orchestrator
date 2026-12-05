@@ -41,6 +41,7 @@ function world(t, {
   necessity = yesFor,
   withGauge = true,
   newRequestId,
+  hasFile = () => true,
 }) {
   const record = openEventRecord(tmpDir(t));
   const proposeArgs = [];
@@ -48,7 +49,7 @@ function world(t, {
   const judgeCriteria = [];
   let seq = 0;
   const ports = {
-    graph: { hasFile: () => true },
+    graph: { hasFile },
     ontology: { check: () => null },
     propose: {
       fill: (arg) => {
@@ -352,5 +353,33 @@ describe('U9 request reason: a criterion outside the slot is refused at gate 3, 
         'Continue with the known data, or give a better request reason.',
     );
     assert.equal(countOf(w.record, 'evidence.plan'), 1, 'the next answer fills the plan');
+  });
+});
+
+// The two coaches (spec 10.3 bullet 9; parent ruling C). A plan answer naming a file the graph does not hold fails its code criterion,
+// so that attempt is coached. The attempt coach must survive a request that is sent, and a refusal is shown first.
+const missingFile = () => answer({ workItems: [item('w1', { files: ['missing.js'], covers: ['r1'] })] });
+const hasAllFiles = (p) => p !== 'missing.js';
+
+describe('U9 coaches: the attempt coach of a failed answer survives a request (spec 10.3 bullet 9; parent ruling C)', () => {
+  it('a sent request does not drop the coach of an earlier failed attempt: the next propose call still has it', (t) => {
+    const w = world(t, { replies: [missingFile(), toolReq(), PASSING], allowlist: ['search_graph'], hasFile: hasAllFiles });
+    const result = w.fill();
+    assert.equal(result.ok, true);
+    assert.ok(w.proposeArgs[1].coach, 'the failed attempt is coached');
+    assert.equal(w.toolCalls.length, 1, 'the request was sent');
+    assert.deepEqual(w.proposeArgs[2].coach, w.proposeArgs[1].coach, 'the sent request keeps the attempt coach');
+  });
+
+  it('a refusal is shown first; a sent request then clears the refusal, and the attempt coach comes back', (t) => {
+    const w = world(t, {
+      replies: [missingFile(), toolReq({ tool: 'write_file' }), toolReq(), PASSING],
+      allowlist: ['search_graph'],
+      hasFile: hasAllFiles,
+    });
+    w.fill();
+    assert.match(w.proposeArgs[2].coach.text, /^The request was not carried out: write_file is not a permitted tool/);
+    assert.deepEqual(w.proposeArgs[3].coach, w.proposeArgs[1].coach, 'the sent request cleared the refusal, and the attempt coach is back');
+    assert.deepEqual(w.toolCalls, [{ caseId: 'c1', tool: 'search_graph', arguments: { query: 'page' } }]);
   });
 });
