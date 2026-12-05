@@ -7,11 +7,11 @@
 // (3) The consistency scope is supplied by the caller (slice.scope). No U13 source defines InScopeFile or ForbiddenFile membership (spec 8.2 row 5 has no source). With no forbidden list, check returns null, a vacuous pass.
 // (4) overlay, evidence and caseState are validated and not read by any axiom in U13.
 // (5) The ontology version is returned in the justification text; no event records it (spec 10.6 bullet 2 is NOT MET in U13).
-// (6) Axiom DifferentIndividuals has no individuals declared in U13.
+// (6) Axiom DifferentIndividuals declares WriteRollback and ScopePolicy (U14, spec 8.4). The policy rules are in src/policy-rules.js.
 // (7) candidates() returns HighImpactFile members only; target is validated and not used (no TargetPackage facts).
 
 import { ONTOLOGY, validateOntology } from './ontology.js';
-import { normalizePath } from './indexer.js';
+import { scopeMembers } from './policy-rules.js';
 
 const FILE_PREFIX = 'file:';
 const isAbsent = (v) => v === undefined || v === null;
@@ -94,14 +94,6 @@ function proposedFiles(body) {
   return [...files];
 }
 
-// The forbidden paths of a scope. Without a forbidden list the set is empty.
-function forbiddenFiles(scope) {
-  if (!isObject(scope)) throw new TypeError('scope is an object');
-  const list = scope.forbidden ?? [];
-  if (!Array.isArray(list)) throw new TypeError('scope.forbidden is an array of paths');
-  return new Set(list.map((file) => normalizePath(file)));
-}
-
 // The port that checks a proposal against the ontology before the user sees it (spec 8.6, 10.6). sliceFor(caseId) returns the slice of one case.
 export function createOntologyPort({ ontology = ONTOLOGY, sliceFor }) {
   if (typeof sliceFor !== 'function') throw new TypeError('sliceFor is a function from a case id to its slice');
@@ -119,7 +111,8 @@ export function createOntologyPort({ ontology = ONTOLOGY, sliceFor }) {
       // Runs the inference to check the kinds of the slice; its result does not change the check in U13.
       infer({ facts: slice.facts, evidence: slice.evidence, overlay: slice.overlay, caseState: slice.caseState, ontology });
       const proposed = proposedFiles(body);
-      const forbidden = forbiddenFiles(slice.scope ?? {});
+      // The forbidden paths of the case: the membership helper shared with the policy rules (U14, decision a).
+      const forbidden = scopeMembers(slice.scope ?? {}).forbidden;
       if (!disjoint) return null;
       // The proposal makes each file it changes an InScopeFile; a changed file that is forbidden is an InScopeFile and a ForbiddenFile.
       const clashes = proposed.filter((file) => forbidden.has(file)).sort(byText);

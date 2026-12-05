@@ -17,7 +17,7 @@ describe('ontology module (U13)', () => {
     assert.equal(typeof ONTOLOGY_VERSION, 'string');
     assert.ok(ONTOLOGY_VERSION.length > 0);
     assert.equal(ONTOLOGY.version, ONTOLOGY_VERSION);
-    assert.equal(ONTOLOGY_VERSION, 'orchestrator-ontology-1');
+    assert.equal(ONTOLOGY_VERSION, 'orchestrator-ontology-2');
   });
 
   it('ONTOLOGY and its nested objects are frozen', () => {
@@ -38,7 +38,7 @@ describe('ontology module (U13)', () => {
   it('ONTOLOGY evaluates exactly the axioms of spec 8.2 rows 5 and 6 and the HighImpactFile class', () => {
     assert.deepStrictEqual(ONTOLOGY.axioms, [
       { type: 'DisjointClasses', classes: ['InScopeFile', 'ForbiddenFile'] },
-      { type: 'DifferentIndividuals', individuals: [] },
+      { type: 'DifferentIndividuals', individuals: ['ScopePolicy', 'WriteRollback'] },
       {
         type: 'EquivalentClasses',
         class: 'HighImpactFile',

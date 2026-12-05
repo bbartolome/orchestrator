@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createEngine, evidenceProblem } from '../src/engine.js';
 import { openEventRecord } from '../src/event-record.js';
+import { ONTOLOGY_VERSION } from '../src/ontology.js';
 
 // U14, spec 10.6 bullet 2. The evidence event evidence.rules_versions {ontology, policy} records the rule versions that one inference
 // used (Navigator decision Q1, session 56f3f04cc1964b9ebaa8e16ae0c305f5). This file tests the vocabulary entry only. The engine call
@@ -12,7 +13,7 @@ import { openEventRecord } from '../src/event-record.js';
 // bullet 2 is NOT MET.
 const USER = { kind: 'user' };
 const SYSTEM = { kind: 'system' };
-const VERSIONS = { ontology: 'orchestrator-ontology-1', policy: 'policy-rules-1' };
+const VERSIONS = { ontology: ONTOLOGY_VERSION, policy: 'policy-rules-1' };
 
 function tmpDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-rules-versions-'));
