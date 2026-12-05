@@ -19,17 +19,35 @@
 //     released again. U10 adds the guard.
 // (e) A slot with gauge criteria is blocked when ports.gauge or ports.models is absent (U7; no write, no coach, no
 //     attempt). The attempts of a slot are evidence.slot_attempt events, read from the record since the entry into the
-//     state (U8). A Not sure verdict counts as a failed verdict until U9 adds the user path. The request paths of U9
-//     (Ask user, Tool request, their budgets) are not built. Spec 10.2 bullet 11 is checked as configuration only:
+//     state (U8). A Not sure verdict counts as a failed verdict. The U9 request paths (Ask user and Tool request) run their gates,
+//     and their budgets stop the slot. A request that reaches gate 5 with no gauge port is blocked with no record (U9).
+//     Spec 10.2 bullet 11 is checked as configuration only:
 //     ports.models.propose is not compared with the model that answered a propose call, because a propose reply
 //     carries no model id. A reply from another gauge model throws with no model_call (see judgeGauge).
 // (f) The coach text of a failed attempt is not stored (U8). After a restart, the first propose call for the slot has no
 //     coach. The attempt count and the stop are durable: they are read from evidence.slot_attempt. A fix is a later unit.
+//     A waiting question drops the attempt coach in the same way: the Answer starts a fill with no coach (U9; parent ruling 2).
+// (g) U9 request limits. The gate 4 search reads the case file only: the code graph is not built (U12), so every gate 4
+//     result has the graph half as not_built. The read-only tool allowlist is empty, so every tool request is refused at gate 1
+//     until U12. Gate 3 checks that the criterion belongs to the slot, not that it is open (per-criterion verdicts are not
+//     recorded). The results of a fill (known and sent tool results) are not persisted: after a restart they come back only when
+//     a request repeats and gate 4 finds it known. A question's "one question" check is a heuristic (one line, one question mark).
+//     A known request spends no budget. A second known hit on one request key in the same state entry stops the slot as no
+//     progress (U9). The request budget stop is not a record: after a re-advance, the next propose call may write one more
+//     refused request before the stop. A known repeat past a used-up budget is refused at gate 2 and the slot stops, because
+//     gate 2 runs before gate 4 (spec 9.6; parent ruling 1). Example: the user_questions budget is 2, Q1 and Q2 are answered,
+//     and the model asks Q1 again. It is refused with "the user_questions budget of 2 is used up", and the slot stops with
+//     "slot requests exhausted: plan". A question that still waits with the same key returns its request id, with no record
+//     and no spend (U9; parent ruling 3). The gate 5 refusal coach carries the gauge's free-text reason. This is gauge output
+//     carried into the coach, not yet capped or fixed (open item; U9 review).
+//     Gate 5 uses judgeGauge with the fixed necessity criterion; a stored answer enters a propose call as data (spec 10.7).
+//     The Answer command's closed-case refusal is not tested: a closed case needs the approval path (U10).
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
 import { legalSteps, selectStep } from './legal-steps.js';
-import { NOT_SURE_COACH, getSlotDefinitions, readEnvelope } from './slot-contracts.js';
+import { NECESSITY_CRITERION, NOT_SURE_COACH, REQUEST_REFUSED_COACH, getSlotDefinitions, readEnvelope } from './slot-contracts.js';
+import { READ_ONLY_TOOLS, requestKey, runGates } from './request-gates.js';
 import { checkPlanFilesInGraph, checkPlanCriteriaCovered, checkPlanNoCycles, fillCoachText } from './code-criteria.js';
 import { VERDICTS, answerStringsOf, checkModelsDiffer, gaugeProblem, readGaugeVerdict } from './gauge.js';
 
@@ -40,12 +58,17 @@ export const SELF_CHECK_MAX_RETRIES = 2;
 // The limit on code work with done false in any state other than Integrate, counted from each entry into the state (U8).
 // A placeholder, like INTEGRATE_MAX_ATTEMPTS.
 export const CODE_WORK_MAX_ATTEMPTS = 3;
+// The longest answer a user may give (U9). A placeholder, like the other limits. The answer is data: it is type-checked and
+// length-capped, and nothing parses it (U11 owns free-text interpretation).
+export const ANSWER_MAX_LENGTH = 2000;
 
 const STEP_BUDGET = 200;
 const SYSTEM = Object.freeze({ kind: 'system' });
 const ROLE_PROPOSE = Object.freeze({ kind: 'role', role: 'propose' });
 const MERGE_FACTS = ['merged', 'mandatoryChecksPass', 'objectivesTested', 'inScope', 'policyTasksDone', 'handoffSent'];
 const TRANSITION_RE = /^(change|task)\./;
+// The one command type that is not a transition: the user's answer to a waiting question (U9).
+const ANSWER = 'answer';
 const EVIDENCE_RE = /^evidence\./;
 
 // True only for objects made by a literal, Object.create(null) or JSON.parse.
@@ -97,6 +120,93 @@ function slotAttemptProblem(p) {
   return nonEmpty(p.coached) && p.failed.includes(p.coached) ? null : 'a failed attempt names a coached criterion that is in failed';
 }
 
+// A request record (U9; spec 9.5, 9.6, 10.3 bullets 14 to 18). The gates run in order and stop at the first refusal, so the
+// last gate is the one that decided the outcome. A sent or waiting request has passed gate 5. A known request ends at a known
+// result, and a refused one never reaches a call. Only a waiting ask_user request is open for an answer, and only a sent
+// tool_request carries a tool_result.
+const REQUEST_KINDS = Object.freeze(['ask_user', 'tool_request']);
+const REQUEST_OUTCOMES = Object.freeze(['refused', 'known', 'sent', 'waiting']);
+const GATE_RESULTS = Object.freeze(['pass', 'refuse', 'known', 'not_built']);
+const present = (p, key) => Object.hasOwn(p, key) && p[key] !== undefined;
+
+// The gates in run order. Gate 4 may report not_built for the graph half, which is U12's and is not a refusal.
+function gatesProblem(gates) {
+  if (!Array.isArray(gates) || gates.length === 0) return 'gates must be a non-empty array';
+  const last = gates.length - 1;
+  for (const [i, g] of gates.entries()) {
+    if (!isPlainObject(g) || ![1, 2, 3, 4, 5].includes(g.gate)) return 'each gate needs a gate number from 1 to 5';
+    if (i > 0 && g.gate <= gates[i - 1].gate) return 'gates must run in order';
+    if (!GATE_RESULTS.includes(g.result)) return 'gate result must be pass, refuse, known or not_built';
+    if (typeof g.detail !== 'string') return 'gate detail must be a string';
+    if (g.result === 'refuse' && i !== last) return 'a refusal must be the last gate';
+    if (g.result === 'known' && (g.gate !== 4 || i !== last)) return 'a known result is the last gate, gate 4';
+    if (g.result === 'not_built' && g.gate !== 4) return 'only gate 4 may report not_built';
+  }
+  return null;
+}
+
+function requestProblem(p) {
+  if (!nonEmpty(p.requestId)) return 'requestId must be a non-empty string';
+  if (!nonEmpty(p.slot)) return 'slot must be a non-empty string';
+  if (!REQUEST_KINDS.includes(p.kind)) return "kind must be 'ask_user' or 'tool_request'";
+  if (!isPlainObject(p.reason) || !nonEmpty(p.reason.criterion_id) || !nonEmpty(p.reason.unknown)) {
+    return 'reason must hold a non-empty criterion_id and unknown';
+  }
+  if (!nonEmpty(p.key)) return 'key must be a non-empty string';
+  if (!REQUEST_OUTCOMES.includes(p.outcome)) return 'outcome must be refused, known, sent or waiting';
+  const gatesWhy = gatesProblem(p.gates);
+  if (gatesWhy !== null) return gatesWhy;
+  const last = p.gates.at(-1);
+  if (p.outcome === 'refused' && last.result !== 'refuse') return 'a refused request ends at a refusing gate';
+  if (p.outcome === 'known' && last.result !== 'known') return 'a known request ends at a known result';
+  if ((p.outcome === 'sent' || p.outcome === 'waiting') && !(last.gate === 5 && last.result === 'pass')) {
+    return 'a sent or waiting request has passed gate 5';
+  }
+  if (p.kind === 'ask_user') {
+    if (p.outcome === 'sent') return 'an ask_user request is never sent';
+    if (!nonEmpty(p.question)) return 'an ask_user request needs a question';
+    if (present(p, 'tool') || present(p, 'args')) return 'an ask_user request has no tool or args';
+  } else {
+    if (p.outcome === 'waiting') return 'a tool_request is never waiting';
+    if (!nonEmpty(p.tool) || !isPlainObject(p.args)) return 'a tool_request needs a tool and plain-object args';
+    if (present(p, 'question')) return 'a tool_request has no question';
+  }
+  if (p.outcome === 'known' && !present(p, 'known')) return 'a known request needs known';
+  if (p.outcome !== 'known' && present(p, 'known')) return 'known is only for a known request';
+  if (p.outcome === 'sent' && !present(p, 'tool_result')) return 'a sent request needs tool_result';
+  if (p.outcome !== 'sent' && present(p, 'tool_result')) return 'tool_result is only for a sent request';
+  return null;
+}
+
+// The answer is data, not an instruction (spec 10.7): it enters a propose call as a context field and nothing reads it as
+// an instruction. Only the user actor may write it (checked in the command path). It is type-checked and length-capped here.
+function answerProblem(p) {
+  if (!nonEmpty(p.requestId)) return 'requestId must be a non-empty string';
+  if (!nonEmpty(p.key)) return 'key must be a non-empty string';
+  return answerTextProblem(p.answer);
+}
+
+// The answer text alone: a non-empty string, at most ANSWER_MAX_LENGTH characters. Shared by the record and the command.
+function answerTextProblem(answer) {
+  if (typeof answer !== 'string' || answer.trim().length === 0) return 'answer must be a non-empty string';
+  if (answer.length > ANSWER_MAX_LENGTH) return `answer must be at most ${ANSWER_MAX_LENGTH} characters`;
+  return null;
+}
+
+// The Answer command (U9; spec 9.5, 10.4). Only the user may write it, and its payload is closed: the request it answers and the
+// answer text. Code checks the shape and nothing else. Nothing parses the answer: free-text interpretation is U11's. The answer
+// is data, not an instruction: it reaches a propose call as a context entry (spec 10.7).
+function answerCommandProblem(command) {
+  const actorWhy = commandActorProblem(command.actor);
+  if (actorWhy !== null) return actorWhy;
+  if (command.actor.kind !== 'user') return 'an answer comes only from the user';
+  if (!nonEmpty(command.caseId)) return 'caseId must be a non-empty string';
+  if (!isPlainObject(command.payload)) return 'payload must be a plain object';
+  if (Object.keys(command.payload).sort().join(',') !== 'answer,requestId') return 'the answer payload is exactly requestId and answer';
+  if (!nonEmpty(command.payload.requestId)) return 'requestId must be a non-empty string';
+  return answerTextProblem(command.payload.answer);
+}
+
 // The evidence vocabulary (validated on write). The engine writes all of these with a system actor.
 const EVIDENCE_RULES = {
   'evidence.slot_filled': (p) => {
@@ -115,6 +225,8 @@ const EVIDENCE_RULES = {
   'evidence.attempt': (p) => (nonEmpty(p.step) && nonEmpty(p.state) ? null : 'step and state must be non-empty strings'),
   'evidence.attempts_exhausted': (p) => (nonEmpty(p.state) ? null : 'state must be a non-empty string'),
   'evidence.slot_attempt': slotAttemptProblem,
+  'evidence.request': requestProblem,
+  'evidence.answer': answerProblem,
   'evidence.blocker': idField('findingId'),
   'evidence.blocker_cleared': idField('findingId'),
   'evidence.model_call': (p) => (nonEmpty(p.role) && nonEmpty(p.model) ? null : 'role and model must be non-empty strings'),
@@ -176,6 +288,7 @@ function commandProblem(command) {
   if (!isPlainObject(command)) return 'command must be an object';
   if (Object.hasOwn(command, 'text')) return 'free text is handled by U11';
   if (!nonEmpty(command.type)) return 'command type must be a non-empty string';
+  if (command.type === ANSWER) return answerCommandProblem(command);
   if (isEvidence(command.type)) return 'evidence events are written by the engine only';
   if (!isTransition(command.type)) return 'command type must be a change. or task. event';
   if (!nonEmpty(command.caseId)) return 'caseId must be a non-empty string';
@@ -201,6 +314,67 @@ function slotAttemptsOf(view, slot) {
     .map(({ event }) => event.payload);
 }
 
+// The requests of one slot and one kind since the entry into the current state (U9). Read from the record only: each item is the
+// payload of one evidence.request, in order. A known request spends no budget: its answer or result is already on the record.
+// Refused, waiting and sent requests all count, so the budget counts every request that was examined and was not known.
+function requestsOf(view, slot, kind) {
+  return view.evidence
+    .filter(({ event, index }) => event.type === 'evidence.request' && event.payload.slot === slot &&
+      event.payload.kind === kind && event.payload.outcome !== 'known' && index > view.entryIndex)
+    .map(({ event }) => event.payload);
+}
+
+// The request id of a question of this slot that still waits for the user, with this key, since the entry into the current state, or
+// null (U9; parent ruling 3). A question that has an answer is not waiting: its answer makes it known at gate 4. A re-run of the fill
+// while the question waits returns this request id, with no new record and no spend.
+function openRequestOf(view, slot, key) {
+  const answered = new Set(view.evidence
+    .filter(({ event }) => event.type === 'evidence.answer')
+    .map(({ event }) => event.payload.requestId));
+  const open = view.evidence
+    .filter(({ event, index }) => event.type === 'evidence.request' && event.payload.slot === slot &&
+      event.payload.outcome === 'waiting' && event.payload.key === key && index > view.entryIndex)
+    .map(({ event }) => event.payload.requestId)
+    .find((id) => !answered.has(id));
+  return open ?? null;
+}
+
+// True when a request key of one slot is known for a second time since the entry into the current state (U9). The first known hit
+// is allowed, because its answer or result is already in the propose context. A second known hit on the same key is no progress.
+function repeatedKnownOf(view, slot) {
+  const seen = new Set();
+  for (const { event, index } of view.evidence) {
+    const { payload } = event;
+    if (event.type !== 'evidence.request' || payload.slot !== slot || payload.outcome !== 'known' || index <= view.entryIndex) continue;
+    if (seen.has(payload.key)) return true;
+    seen.add(payload.key);
+  }
+  return false;
+}
+
+// The answers the user gave to requests of one slot since the entry into the current state (U9). Each answer is found through its
+// request record, and is data for the propose role, not an instruction (spec 10.7).
+function answerContextOf(view, slot) {
+  const requests = new Map(view.evidence
+    .filter(({ event }) => event.type === 'evidence.request')
+    .map(({ event }) => [event.payload.requestId, event.payload]));
+  return view.evidence
+    .filter(({ event, index }) => event.type === 'evidence.answer' && index > view.entryIndex)
+    .flatMap(({ event }) => {
+      const request = requests.get(event.payload.requestId);
+      return request !== undefined && request.slot === slot
+        ? [{ kind: 'answer', criterion_id: request.reason.criterion_id, unknown: request.reason.unknown, answer: event.payload.answer }]
+        : [];
+    });
+}
+
+// Adds an answer to a fill's context once, by its criterion and unknown (U9). The answer is data, not an instruction (spec 10.7).
+function addAnswer(context, request, answer) {
+  const { criterion_id: criterionId, unknown } = request.request_reason;
+  if (context.some((c) => c.kind === 'answer' && c.criterion_id === criterionId && c.unknown === unknown)) return;
+  context.push({ kind: 'answer', criterion_id: criterionId, unknown, answer });
+}
+
 // Why a slot may not be asked again, or null (spec 9.4, 10.3 bullets 11 and 12). Two failed attempts in a row that coached the
 // same criterion are no progress. Otherwise the budget caps all answers examined, passed or failed.
 function slotStopOf(attempts, budgetAttempts) {
@@ -220,7 +394,8 @@ function slotStopOutcome(caseId, slot, attempts, why) {
     if (a.outcome !== 'failed') continue;
     if (best === null || a.failed.length <= best.failed.length) best = a;
   }
-  const reason = why === 'no progress' ? `slot no progress: ${slot}` : `slot attempts exhausted: ${slot}`;
+  const reason = why === 'no progress' ? `slot no progress: ${slot}`
+    : why === 'requests' ? `slot requests exhausted: ${slot}` : `slot attempts exhausted: ${slot}`;
   return {
     status: 'blocked',
     caseId,
@@ -260,6 +435,11 @@ export function createEngine({
   codeWorkMaxAttempts = CODE_WORK_MAX_ATTEMPTS,
   selfCheckMaxRetries = SELF_CHECK_MAX_RETRIES,
   newCaseId = () => crypto.randomUUID(),
+  // The id of each request record (U9). Tests inject fixed ids; the answer refers to the request by this id.
+  newRequestId = () => crypto.randomUUID(),
+  // The read-only tools the propose role may call (U9). The default is empty until U12, so every tool request is refused at gate 1.
+  // A test passes a list to exercise the call path with a fake tool port.
+  readOnlyTools = READ_ONLY_TOOLS,
   // Test seam. The real rules never return two steps of the top rank, so a tie needs this.
   legalStepsOf = legalSteps,
 }) {
@@ -478,6 +658,12 @@ export function createEngine({
     appendEvent(run, caseId, SYSTEM, 'evidence.slot_attempt', payload, false);
   }
 
+  // A request record (U9) is written without a requeue, as a slot attempt is: no rule reads it as a fact.
+  function appendRequest(run, caseId, payload) {
+    assertEvidence('evidence.request', payload);
+    appendEvent(run, caseId, SYSTEM, 'evidence.request', payload, false);
+  }
+
   const stopIfRefused = (caseId, result) => (result.ok ? null : blocked(caseId, result.reason));
 
   // Asks the triage role to choose on a tie. Returns the offered step it chose, or null.
@@ -623,6 +809,71 @@ export function createEngine({
     return null;
   }
 
+  // The text the gate 5 judge reads: the request, so that its quote comes from the request itself (U9 decision 1).
+  const necessityBody = (envelope) => (envelope.kind === 'ask_user'
+    ? { unknown: envelope.request_reason.unknown, question: envelope.question }
+    : { unknown: envelope.request_reason.unknown, tool: envelope.tool, arguments: envelope.arguments });
+
+  // Examines one request (U9; spec 9.5, 9.6, 10.3 bullets 14 to 18). Gates 1 to 4 run in runGates. Gate 5 is the necessity call:
+  // judgeGauge with the fixed NECESSITY_CRITERION, where only a Yes passes (spec 10.3 bullet 16). A request that passes runs its
+  // call: a tool call, with the fake or real tool port. Every request is recorded with its gate results. The one exception is
+  // a configuration block: a request that reaches gate 5 with no gauge port is blocked with no record and no call, as a slot
+  // with gauge criteria is blocked without the gauge port (U7).
+  // Returns { status: 'refused', reason, used, limit } | { status: 'known', known } | { status: 'sent', tool_result } |
+  // { status: 'blocked', reason }. used counts the requests of this kind since the state entry, refused ones included.
+  function examineRequest(run, caseId, slot, slotDef, envelope) {
+    const view = viewOf(snapshot(), caseId);
+    // A question that still waits for the user is not asked again: its request id comes back, with no record and no spend (U9).
+    const open = openRequestOf(view, slot, requestKey(envelope));
+    if (open !== null) return { status: 'waiting', requestId: open };
+    const used = requestsOf(view, slot, envelope.kind).length;
+    const limit = slotDef.budget[envelope.kind === 'ask_user' ? 'user_questions' : 'tool_requests'];
+    const ran = runGates({ request: envelope, slotDef, view, used, allowlist: readOnlyTools });
+    const gates = [...ran.gates];
+    const writeRecord = (outcome, extra) => {
+      const requestId = newRequestId();
+      if (!nonEmpty(requestId)) throw new TypeError('newRequestId must return a non-empty string');
+      appendRequest(run, caseId, {
+        requestId,
+        slot,
+        kind: envelope.kind,
+        reason: { criterion_id: envelope.request_reason.criterion_id, unknown: envelope.request_reason.unknown },
+        key: ran.key,
+        ...(envelope.kind === 'ask_user' ? { question: envelope.question } : { tool: envelope.tool, args: envelope.arguments }),
+        gates,
+        outcome,
+        ...extra,
+      });
+      return requestId;
+    };
+    if (ran.outcome === 'refused') {
+      writeRecord('refused', {});
+      return { status: 'refused', reason: gates.at(-1).detail, used, limit };
+    }
+    if (ran.outcome === 'known') {
+      writeRecord('known', { known: ran.known });
+      return { status: 'known', known: ran.known };
+    }
+    if (!gaugeConfigured()) return { status: 'blocked', reason: 'gauge port not configured: ' + NECESSITY_CRITERION.id };
+    const judged = judgeGauge(run, caseId, slot, [NECESSITY_CRITERION], necessityBody(envelope));
+    if (judged !== null) {
+      gates.push({ gate: 5, result: 'refuse', detail: `the unknown is not shown to be necessary (${judged.kind}): ${judged.values.reason}` });
+      writeRecord('refused', {});
+      return { status: 'refused', reason: gates.at(-1).detail, used, limit };
+    }
+    gates.push({ gate: 5, result: 'pass', detail: 'the unknown is necessary for the criterion' });
+    // The question goes to the user (spec 9.5). The record stays waiting until the user's Answer command names this request.
+    if (envelope.kind === 'ask_user') {
+      const requestId = writeRecord('waiting', {});
+      return { status: 'waiting', requestId };
+    }
+    // The tool call. The port returns the result as data; the result is stored with the record, so a repeat is known (gate 4).
+    const toolResult = callPort(ports, 'tool', 'call', { caseId, tool: envelope.tool, arguments: structuredClone(envelope.arguments) });
+    if (toolResult === undefined) throw new TypeError('tool port must return a result');
+    writeRecord('sent', { tool_result: toolResult });
+    return { status: 'sent', tool_result: toolResult };
+  }
+
   // Fills a slot from the propose role. Each reply is read against the slot contract first. A non-answer waits, with
   // no write and no attempt spent. Before each propose call the slot's attempts since the entry into the state are read
   // from the record: a stop (no progress, or the budget used up) ends the step with its outcome, and no call is made (U8).
@@ -636,17 +887,53 @@ export function createEngine({
     const slotDef = defs.slots[step.slot];
     const codeCriteria = codeCriteriaOf(slotDef);
     const gaugeCriteria = gaugeCriteriaOf(slotDef);
-    let coach = null;
+    // Two coaches (U9; spec 10.3 bullet 9). The attempt coach is the coach of the last failed answer. The refusal coach is the coach of
+    // the last refused request. A refusal is shown first. A known or a sent request clears only the refusal coach, so the attempt
+    // coach of an earlier failed answer still reaches the propose role.
+    let attemptCoach = null;
+    let refusalCoach = null;
+    // The context of this fill, given to each propose call as data (U9; spec 9.5, 9.6, 10.7): the answers the user gave in this
+    // state, read from the record, then the known and sent results of this fill. The results of this fill are not persisted:
+    // after a restart they are rebuilt only when the same request repeats and gate 4 finds it known.
+    const context = answerContextOf(viewOf(snapshot(), caseId), step.slot);
     for (;;) {
-      const attempts = slotAttemptsOf(viewOf(snapshot(), caseId), step.slot);
-      const stop = slotStopOf(attempts, slotDef.budget.attempts);
+      const view = viewOf(snapshot(), caseId);
+      const attempts = slotAttemptsOf(view, step.slot);
+      // A second known hit on one request is no progress (U9): it stops the slot with the no-progress outcome, read from the record.
+      const stop = slotStopOf(attempts, slotDef.budget.attempts) ?? (repeatedKnownOf(view, step.slot) ? 'no progress' : null);
       if (stop !== null) return slotStopOutcome(caseId, step.slot, attempts, stop);
       // The request carries the slot's schema and criteria (spec 10.2 bullet 7), and the coach once there is one.
-      const args = { caseId, step, schema: slotDef.body, criteria: slotDef.criteria };
+      const args = {
+        caseId, step, schema: slotDef.body, criteria: slotDef.criteria,
+        ...(context.length > 0 ? { context: [...context] } : {}),
+      };
+      const coach = refusalCoach ?? attemptCoach;
       const reply = callPort(ports, 'propose', 'fill', coach === null ? args : { ...args, coach });
       const read = readEnvelope(reply, slotDef, step.targets);
       if (!read.ok) throw new TypeError('propose reply refused: ' + read.problems.join('; '));
       const { envelope } = read;
+      if (envelope.kind === 'tool_request' || envelope.kind === 'ask_user') {
+        const done = examineRequest(run, caseId, step.slot, slotDef, envelope);
+        if (done.status === 'blocked') return blocked(caseId, done.reason);
+        // A question goes to the user with its request id; the fill ends here, and the user's Answer resumes it (spec 9.5).
+        if (done.status === 'waiting') return { status: 'waiting', caseId, step, envelope, requestId: done.requestId };
+        if (done.status === 'refused') {
+          // A refused request past its budget stops the slot, with the same best-attempt outcome as the attempt stop: a refused
+          // request spends no attempt, so without this stop a propose call that keeps asking would loop (U9).
+          if (done.used >= done.limit) {
+            return slotStopOutcome(caseId, step.slot, slotAttemptsOf(viewOf(snapshot(), caseId), step.slot), 'requests');
+          }
+          // The coach names a criterion only when it is one of this slot: a model-supplied id is never echoed into the coach (U9).
+          const named = slotDef.criteria.some((c) => c.id === envelope.request_reason.criterion_id) ? envelope.request_reason.criterion_id : null;
+          refusalCoach = { criterionId: named, text: fillCoachText(REQUEST_REFUSED_COACH, { reason: done.reason }) };
+          continue;
+        }
+        // A known or a sent result goes to the next propose call as data, and the request is not a failure.
+        if (envelope.kind === 'ask_user') addAnswer(context, envelope, done.known);
+        else context.push({ kind: 'tool_result', tool: envelope.tool, arguments: envelope.arguments, result: done.status === 'known' ? done.known : done.tool_result });
+        refusalCoach = null;
+        continue;
+      }
       if (envelope.kind !== 'answer') return { status: 'waiting', caseId, step, envelope };
       const verdicts = codeCriteria.map((criterion) => ({
         criterion,
@@ -685,7 +972,9 @@ export function createEngine({
       appendSlotAttempt(run, caseId, {
         slot: step.slot, outcome: 'failed', coached: examined.coached, failed: examined.failed, answer: envelope.body,
       });
-      coach = { criterionId: examined.coached, text: examined.text };
+      // The refusal coach, if any, was shown to the call that gave this answer, so it is spent here.
+      attemptCoach = { criterionId: examined.coached, text: examined.text };
+      refusalCoach = null;
     }
   }
 
@@ -764,9 +1053,32 @@ export function createEngine({
     return null;
   }
 
+  // The Answer command (U9; spec 9.5). It answers one waiting question of this case, named by requestId. The answer is written as
+  // evidence.answer with the key of that request and the answering actor, and the case is queued, so the slot is filled again with
+  // the answer in its context (answerContextOf). A question answers once. A closed case takes no answer.
+  function submitAnswer(command) {
+    const { caseId, actor, payload } = command;
+    const view = viewOf(snapshot(), caseId);
+    if (view.state.state === 'Closed') return { ok: false, reason: 'case is closed and must not open again' };
+    const asked = view.evidence.find(({ event }) => event.type === 'evidence.request' && event.payload.requestId === payload.requestId);
+    if (asked === undefined) return { ok: false, reason: 'no question of this case has this requestId' };
+    if (asked.event.payload.outcome !== 'waiting') return { ok: false, reason: 'only a waiting question takes an answer' };
+    if (view.evidence.some(({ event }) => event.type === 'evidence.answer' && event.payload.requestId === payload.requestId)) {
+      return { ok: false, reason: 'this question is already answered' };
+    }
+    const answerPayload = { requestId: payload.requestId, key: asked.event.payload.key, answer: payload.answer };
+    assertEvidence('evidence.answer', answerPayload);
+    const run = newRun();
+    appendEvent(run, caseId, actor, 'evidence.answer', answerPayload);
+    const halted = advance(run);
+    const outcome = halted === null ? run.outcomes.get(caseId) : { status: 'stopped', reason: halted };
+    return { ok: true, events: run.appended, outcome };
+  }
+
   function submit(command) {
     const refusal = commandProblem(command);
     if (refusal !== null) return { ok: false, reason: refusal };
+    if (command.type === ANSWER) return submitAnswer(command);
     const { caseId, type, payload, actor } = command;
     const snap = snapshot();
     const view = viewOf(snap, caseId, kindOf(type));

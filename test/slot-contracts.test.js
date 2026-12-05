@@ -110,11 +110,8 @@ const REFUSED = [
   ['an empty reason', 'plan', { kind: 'not_possible', reason: '', question: 'Which file?' }],
   ['an empty question', 'plan', { kind: 'ask_user', question: '', request_reason: { criterion_id: 'plan_verifiable', unknown: 'file' } }],
   ['a missing request_reason', 'plan', { kind: 'ask_user', question: 'Which file?' }],
-  ['a request_reason naming a criterion the slot does not have', 'plan', {
-    kind: 'ask_user', question: 'Which file?', request_reason: { criterion_id: 'no_such_criterion', unknown: 'file' },
-  }],
-  ['a request_reason naming a criterion of the other slot', SCOPE, {
-    kind: 'ask_user', question: 'Is it?', request_reason: { criterion_id: 'plan_verifiable', unknown: 'x' },
+  ['an empty criterion_id in the request_reason', 'plan', {
+    kind: 'ask_user', question: 'Which file?', request_reason: { criterion_id: '', unknown: 'file' },
   }],
   ['an event not in the targets', SCOPE, { kind: 'answer', body: { event: 'task.merged', payload: {} } }],
   ['an event_choice body with an extra key', SCOPE, {
@@ -206,6 +203,13 @@ describe('10.2 bullet 8 (each reply is one envelope, and code reads it)', () => 
       assert.equal(readEnvelope(reply, slotNamed(name), SCOPE_TARGETS).ok, false);
     });
   }
+
+  it('reads a request_reason that names a criterion outside the slot: membership is checked at gate 3, not here (U9)', () => {
+    const outside = { kind: 'ask_user', question: 'Which file?', request_reason: { criterion_id: 'no_such_criterion', unknown: 'file' } };
+    assert.equal(readEnvelope(outside, planSlot()).ok, true);
+    const otherSlot = { kind: 'ask_user', question: 'Is it?', request_reason: { criterion_id: 'plan_verifiable', unknown: 'x' } };
+    assert.equal(readEnvelope(otherSlot, scopeSlot(), SCOPE_TARGETS).ok, true);
+  });
 
   it('refuses targets that is not an array of non-empty strings, for the event_choice slot', () => {
     assert.equal(readEnvelope(REPLY_FOR[SCOPE].answer, scopeSlot(), 'task.scope_recorded').ok, false);
