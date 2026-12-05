@@ -6,9 +6,10 @@ import path from 'node:path';
 import { createEngine } from '../src/engine.js';
 import { openEventRecord } from '../src/event-record.js';
 import { answerStringsOf } from '../src/gauge.js';
+import { requestKey } from '../src/request-gates.js';
 
-// The tool request path of U9 (spec 9.4, 9.6, 10.3 bullets 16 to 18), with fake ports only: a scripted propose role, a fake tool
-// port and a fake gauge. No model call and no network call. The ask_user path is tested in test/request-ask.test.js (commit 5).
+// The request paths of U9 (spec 9.4, 9.5, 9.6, 10.3 bullets 16 to 18), with fake ports only: a scripted propose role, a fake tool
+// port and a fake gauge. No model call and no network call. The tool request path is at the top; the ask_user path is below it.
 
 const USER = { kind: 'user' };
 const item = (id, { files = [], dependsOn = [], covers = [] } = {}) => ({ id, objective: `do ${id}`, files, dependsOn, covers });
@@ -218,5 +219,82 @@ describe('U9 tool request path: ids (spec 10.3 bullet 18)', () => {
   it('a request id that is not a non-empty string is refused as a TypeError, as a case id is (U9)', (t) => {
     const w = world(t, { replies: [toolReq()], allowlist: ['search_graph'], newRequestId: () => '' });
     assert.throws(() => w.fill(), (err) => err instanceof TypeError && /newRequestId must return a non-empty string/.test(err.message));
+  });
+});
+
+// The ask_user path (spec 9.5): a question is checked by the same gates, and then goes to the user with its request id.
+const question = (over = {}) => ({
+  kind: 'ask_user',
+  question: 'Which page is meant?',
+  request_reason: { criterion_id: 'plan_verifiable', unknown: 'the page name' },
+  ...over,
+});
+const malformedQuestion = () => question({ question: 'Which page? And which tab?' });
+
+describe('U9 ask_user path: the question goes to the user (spec 9.5, 10.3 bullets 14 and 15)', () => {
+  it('a question with no known answer waits for the user: the fill returns the request id, one waiting record holds the question, and no slot attempt is spent (spec 9.5)', (t) => {
+    const w = world(t, { replies: [question(), PASSING] });
+    const result = w.fill();
+    assert.equal(result.outcome.status, 'waiting');
+    assert.equal(result.outcome.requestId, 'req-1');
+    assert.equal(result.outcome.envelope.kind, 'ask_user');
+    assert.equal(w.proposeArgs.length, 1, 'the propose role is not asked again until the user answers');
+    assert.equal(w.engine.state('c1').state, 'Plan');
+    const [req] = requestsOf(w.record);
+    assert.equal(req.outcome, 'waiting');
+    assert.equal(req.question, 'Which page is meant?');
+    assert.deepEqual(req.gates.map((g) => [g.gate, g.result]), [[1, 'pass'], [2, 'pass'], [3, 'pass'], [4, 'not_built'], [5, 'pass']]);
+    assert.equal(countOf(w.record, 'evidence.slot_attempt'), 0);
+    assert.equal(w.toolCalls.length, 0);
+  });
+
+  it('a question the case file already answers is known: the answer goes to the next propose call as data, and the user is not asked (spec 9.5)', (t) => {
+    const w = world(t, { replies: [question(), PASSING] });
+    w.record.append({
+      caseId: 'c1', actor: { kind: 'system' }, type: 'evidence.answer',
+      payload: { requestId: 'earlier', key: requestKey(question()), answer: 'The page is /about.' },
+    });
+    const result = w.fill();
+    assert.equal(w.proposeArgs.length, 2, 'the known answer lets the propose role go on');
+    assert.deepEqual(w.proposeArgs[1].context, [
+      { kind: 'answer', criterion_id: 'plan_verifiable', unknown: 'the page name', answer: 'The page is /about.' },
+    ]);
+    assert.equal(requestsOf(w.record)[0].outcome, 'known');
+    assert.equal(requestsOf(w.record).length, 1, 'no waiting record: the user was not asked');
+    // The fill goes on past the known answer to a filled plan, and the next wait is the approval (spec 10.4), not a question.
+    assert.equal(countOf(w.record, 'evidence.plan'), 1);
+    assert.equal(result.outcome.step.action, 'ask_approval');
+  });
+
+  it('a question that is not one question is refused at gate 2 and coached; past the question budget the slot stops (spec 10.3 bullet 11; U9)', (t) => {
+    const w = world(t, { replies: [malformedQuestion(), malformedQuestion(), malformedQuestion(), PASSING] });
+    const result = w.fill();
+    assert.equal(w.proposeArgs.length, 3, 'no fourth propose call after the stop');
+    assert.equal(result.outcome.reason, 'slot requests exhausted: plan');
+    assert.deepEqual(requestsOf(w.record).map((r) => r.gates.at(-1).detail), [
+      'the question is not one question',
+      'the question is not one question',
+      'the user_questions budget of 2 is used up',
+    ]);
+    assert.equal(w.proposeArgs[1].coach.text.startsWith('The request was not carried out: the question is not one question.'), true);
+  });
+
+  it('a question that reaches gate 5 with no gauge port is blocked with no record (U7 pattern)', (t) => {
+    const w = world(t, { replies: [question()], withGauge: false });
+    const result = w.fill();
+    assert.equal(result.outcome.status, 'blocked');
+    assert.equal(result.outcome.reason, 'gauge port not configured: necessity');
+    assert.equal(requestsOf(w.record).length, 0);
+  });
+
+  it('a gauge No on necessity refuses a question, and the propose role is coached with the verdict (spec 10.3 bullet 16)', (t) => {
+    const w = world(t, {
+      replies: [question(), PASSING],
+      necessity: () => ({ verdict: 'No', reason: 'the page name is already known', quote: 'the page name' }),
+    });
+    w.fill();
+    const [req] = requestsOf(w.record);
+    assert.equal(req.outcome, 'refused');
+    assert.match(w.proposeArgs[1].coach.text, /the unknown is not shown to be necessary \(No\): the page name is already known/);
   });
 });

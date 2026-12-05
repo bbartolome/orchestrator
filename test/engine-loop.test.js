@@ -129,13 +129,9 @@ const PASSING = planReply(item('w1', { files: ['a.js'], covers: ['r1'] }));
 // Fails plan_files_in_graph when the graph lacks x.js.
 const MISSING_FILE = planReply(item('w1', { files: ['x.js'], covers: ['r1'] }));
 const GRAPH_WITHOUT_X = { hasFile: (p) => p !== 'x.js' };
-// The three non-answer replies, each with the fields its envelope needs (spec 7.3).
+// The non-answer reply that still waits with no write: not_possible (spec 7.3). ask_user and tool_request are tested in
+// test/request-paths.test.js (U9).
 const NON_ANSWERS = {
-  ask_user: {
-    kind: 'ask_user',
-    question: 'Which page is meant?',
-    request_reason: { criterion_id: 'plan_files_in_graph', unknown: 'the page name' },
-  },
   not_possible: { kind: 'not_possible', reason: 'The page is not in the context pack.', question: 'Which page is meant?' },
 };
 

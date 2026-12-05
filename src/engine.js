@@ -285,6 +285,29 @@ function requestsOf(view, slot, kind) {
     .map(({ event }) => event.payload);
 }
 
+// The answers the user gave to requests of one slot since the entry into the current state (U9). Each answer is found through its
+// request record, and is data for the propose role, not an instruction (spec 10.7).
+function answerContextOf(view, slot) {
+  const requests = new Map(view.evidence
+    .filter(({ event }) => event.type === 'evidence.request')
+    .map(({ event }) => [event.payload.requestId, event.payload]));
+  return view.evidence
+    .filter(({ event, index }) => event.type === 'evidence.answer' && index > view.entryIndex)
+    .flatMap(({ event }) => {
+      const request = requests.get(event.payload.requestId);
+      return request !== undefined && request.slot === slot
+        ? [{ kind: 'answer', criterion_id: request.reason.criterion_id, unknown: request.reason.unknown, answer: event.payload.answer }]
+        : [];
+    });
+}
+
+// Adds an answer to a fill's context once, by its criterion and unknown (U9). The answer is data, not an instruction (spec 10.7).
+function addAnswer(context, request, answer) {
+  const { criterion_id: criterionId, unknown } = request.request_reason;
+  if (context.some((c) => c.kind === 'answer' && c.criterion_id === criterionId && c.unknown === unknown)) return;
+  context.push({ kind: 'answer', criterion_id: criterionId, unknown, answer });
+}
+
 // Why a slot may not be asked again, or null (spec 9.4, 10.3 bullets 11 and 12). Two failed attempts in a row that coached the
 // same criterion are no progress. Otherwise the budget caps all answers examined, passed or failed.
 function slotStopOf(attempts, budgetAttempts) {
@@ -751,6 +774,7 @@ export function createEngine({
         outcome,
         ...extra,
       });
+      return requestId;
     };
     if (ran.outcome === 'refused') {
       writeRecord('refused', {});
@@ -768,6 +792,11 @@ export function createEngine({
       return { status: 'refused', reason: gates.at(-1).detail, used, limit };
     }
     gates.push({ gate: 5, result: 'pass', detail: 'the unknown is necessary for the criterion' });
+    // The question goes to the user (spec 9.5). The record stays waiting until the user's Answer command names this request.
+    if (envelope.kind === 'ask_user') {
+      const requestId = writeRecord('waiting', {});
+      return { status: 'waiting', requestId };
+    }
     // The tool call. The port returns the result as data; the result is stored with the record, so a repeat is known (gate 4).
     const toolResult = callPort(ports, 'tool', 'call', { caseId, tool: envelope.tool, arguments: structuredClone(envelope.arguments) });
     if (toolResult === undefined) throw new TypeError('tool port must return a result');
@@ -789,10 +818,10 @@ export function createEngine({
     const codeCriteria = codeCriteriaOf(slotDef);
     const gaugeCriteria = gaugeCriteriaOf(slotDef);
     let coach = null;
-    // The known results and the results of sent requests of this fill, given to the next propose call as data (U9; spec 9.5, 9.6).
-    // A context entry is data, not an instruction (spec 10.7). The list is not persisted: after a restart it is rebuilt only when
-    // the same request repeats and gate 4 finds its record known.
-    const context = [];
+    // The context of this fill, given to each propose call as data (U9; spec 9.5, 9.6, 10.7): the answers the user gave in this
+    // state, read from the record, then the known and sent results of this fill. The results of this fill are not persisted:
+    // after a restart they are rebuilt only when the same request repeats and gate 4 finds it known.
+    const context = answerContextOf(viewOf(snapshot(), caseId), step.slot);
     for (;;) {
       const attempts = slotAttemptsOf(viewOf(snapshot(), caseId), step.slot);
       const stop = slotStopOf(attempts, slotDef.budget.attempts);
@@ -806,9 +835,11 @@ export function createEngine({
       const read = readEnvelope(reply, slotDef, step.targets);
       if (!read.ok) throw new TypeError('propose reply refused: ' + read.problems.join('; '));
       const { envelope } = read;
-      if (envelope.kind === 'tool_request') {
+      if (envelope.kind === 'tool_request' || envelope.kind === 'ask_user') {
         const done = examineRequest(run, caseId, step.slot, slotDef, envelope);
         if (done.status === 'blocked') return blocked(caseId, done.reason);
+        // A question goes to the user with its request id; the fill ends here, and the user's Answer resumes it (spec 9.5).
+        if (done.status === 'waiting') return { status: 'waiting', caseId, step, envelope, requestId: done.requestId };
         if (done.status === 'refused') {
           // A refused request past its budget stops the slot, with the same best-attempt outcome as the attempt stop: a refused
           // request spends no attempt, so without this stop a propose call that keeps asking would loop (U9).
@@ -819,10 +850,8 @@ export function createEngine({
           continue;
         }
         // A known or a sent result goes to the next propose call as data, and the request is not a failure.
-        context.push({
-          kind: 'tool_result', tool: envelope.tool, arguments: envelope.arguments,
-          result: done.status === 'known' ? done.known : done.tool_result,
-        });
+        if (envelope.kind === 'ask_user') addAnswer(context, envelope, done.known);
+        else context.push({ kind: 'tool_result', tool: envelope.tool, arguments: envelope.arguments, result: done.status === 'known' ? done.known : done.tool_result });
         coach = null;
         continue;
       }
