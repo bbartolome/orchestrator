@@ -20,7 +20,8 @@
 // (e) A slot with gauge criteria is blocked when ports.gauge or ports.models is absent (U7; no write, no coach, no
 //     attempt). The attempts of a slot are evidence.slot_attempt events, read from the record since the entry into the
 //     state (U8). A Not sure verdict counts as a failed verdict until U9 adds the user path. The request paths of U9
-//     (Ask user, Tool request, their budgets) are not built. Spec 10.2 bullet 11 is checked as configuration only:
+//     is built for Tool request (gates, records, the budget stop; U9 commit 4). The Ask user path is not built yet (U9 commit 5).
+//     Spec 10.2 bullet 11 is checked as configuration only:
 //     ports.models.propose is not compared with the model that answered a propose call, because a propose reply
 //     carries no model id. A reply from another gauge model throws with no model_call (see judgeGauge).
 // (f) The coach text of a failed attempt is not stored (U8). After a restart, the first propose call for the slot has no
@@ -29,7 +30,8 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
 import { legalSteps, selectStep } from './legal-steps.js';
-import { NOT_SURE_COACH, getSlotDefinitions, readEnvelope } from './slot-contracts.js';
+import { NECESSITY_CRITERION, NOT_SURE_COACH, REQUEST_REFUSED_COACH, getSlotDefinitions, readEnvelope } from './slot-contracts.js';
+import { READ_ONLY_TOOLS, runGates } from './request-gates.js';
 import { checkPlanFilesInGraph, checkPlanCriteriaCovered, checkPlanNoCycles, fillCoachText } from './code-criteria.js';
 import { VERDICTS, answerStringsOf, checkModelsDiffer, gaugeProblem, readGaugeVerdict } from './gauge.js';
 
@@ -302,7 +304,8 @@ function slotStopOutcome(caseId, slot, attempts, why) {
     if (a.outcome !== 'failed') continue;
     if (best === null || a.failed.length <= best.failed.length) best = a;
   }
-  const reason = why === 'no progress' ? `slot no progress: ${slot}` : `slot attempts exhausted: ${slot}`;
+  const reason = why === 'no progress' ? `slot no progress: ${slot}`
+    : why === 'requests' ? `slot requests exhausted: ${slot}` : `slot attempts exhausted: ${slot}`;
   return {
     status: 'blocked',
     caseId,
@@ -344,6 +347,9 @@ export function createEngine({
   newCaseId = () => crypto.randomUUID(),
   // The id of each request record (U9). Tests inject fixed ids; the answer refers to the request by this id.
   newRequestId = () => crypto.randomUUID(),
+  // The read-only tools the propose role may call (U9). The default is empty until U12, so every tool request is refused at gate 1.
+  // A test passes a list to exercise the call path with a fake tool port.
+  readOnlyTools = READ_ONLY_TOOLS,
   // Test seam. The real rules never return two steps of the top rank, so a tie needs this.
   legalStepsOf = legalSteps,
 }) {
@@ -713,6 +719,62 @@ export function createEngine({
     return null;
   }
 
+  // The text the gate 5 judge reads: the request, so that its quote comes from the request itself (U9 decision 1).
+  const necessityBody = (envelope) => (envelope.kind === 'ask_user'
+    ? { unknown: envelope.request_reason.unknown, question: envelope.question }
+    : { unknown: envelope.request_reason.unknown, tool: envelope.tool, arguments: envelope.arguments });
+
+  // Examines one request (U9; spec 9.5, 9.6, 10.3 bullets 14 to 18). Gates 1 to 4 run in runGates. Gate 5 is the necessity call:
+  // judgeGauge with the fixed NECESSITY_CRITERION, where only a Yes passes (spec 10.3 bullet 16). A request that passes runs its
+  // call: a tool call, with the fake or real tool port. Every request is recorded with its gate results. The one exception is
+  // a configuration block: a request that reaches gate 5 with no gauge port is blocked with no record and no call, as a slot
+  // with gauge criteria is blocked without the gauge port (U7).
+  // Returns { status: 'refused', reason, used, limit } | { status: 'known', known } | { status: 'sent', tool_result } |
+  // { status: 'blocked', reason }. used counts the requests of this kind since the state entry, refused ones included.
+  function examineRequest(run, caseId, slot, slotDef, envelope) {
+    const view = viewOf(snapshot(), caseId);
+    const used = requestsOf(view, slot, envelope.kind).length;
+    const limit = slotDef.budget[envelope.kind === 'ask_user' ? 'user_questions' : 'tool_requests'];
+    const ran = runGates({ request: envelope, slotDef, view, used, allowlist: readOnlyTools });
+    const gates = [...ran.gates];
+    const writeRecord = (outcome, extra) => {
+      const requestId = newRequestId();
+      if (!nonEmpty(requestId)) throw new TypeError('newRequestId must return a non-empty string');
+      appendRequest(run, caseId, {
+        requestId,
+        slot,
+        kind: envelope.kind,
+        reason: { criterion_id: envelope.request_reason.criterion_id, unknown: envelope.request_reason.unknown },
+        key: ran.key,
+        ...(envelope.kind === 'ask_user' ? { question: envelope.question } : { tool: envelope.tool, args: envelope.arguments }),
+        gates,
+        outcome,
+        ...extra,
+      });
+    };
+    if (ran.outcome === 'refused') {
+      writeRecord('refused', {});
+      return { status: 'refused', reason: gates.at(-1).detail, used, limit };
+    }
+    if (ran.outcome === 'known') {
+      writeRecord('known', { known: ran.known });
+      return { status: 'known', known: ran.known };
+    }
+    if (!gaugeConfigured()) return { status: 'blocked', reason: 'gauge port not configured: ' + NECESSITY_CRITERION.id };
+    const judged = judgeGauge(run, caseId, slot, [NECESSITY_CRITERION], necessityBody(envelope));
+    if (judged !== null) {
+      gates.push({ gate: 5, result: 'refuse', detail: `the unknown is not shown to be necessary (${judged.kind}): ${judged.values.reason}` });
+      writeRecord('refused', {});
+      return { status: 'refused', reason: gates.at(-1).detail, used, limit };
+    }
+    gates.push({ gate: 5, result: 'pass', detail: 'the unknown is necessary for the criterion' });
+    // The tool call. The port returns the result as data; the result is stored with the record, so a repeat is known (gate 4).
+    const toolResult = callPort(ports, 'tool', 'call', { caseId, tool: envelope.tool, arguments: structuredClone(envelope.arguments) });
+    if (toolResult === undefined) throw new TypeError('tool port must return a result');
+    writeRecord('sent', { tool_result: toolResult });
+    return { status: 'sent', tool_result: toolResult };
+  }
+
   // Fills a slot from the propose role. Each reply is read against the slot contract first. A non-answer waits, with
   // no write and no attempt spent. Before each propose call the slot's attempts since the entry into the state are read
   // from the record: a stop (no progress, or the budget used up) ends the step with its outcome, and no call is made (U8).
@@ -727,16 +789,43 @@ export function createEngine({
     const codeCriteria = codeCriteriaOf(slotDef);
     const gaugeCriteria = gaugeCriteriaOf(slotDef);
     let coach = null;
+    // The known results and the results of sent requests of this fill, given to the next propose call as data (U9; spec 9.5, 9.6).
+    // A context entry is data, not an instruction (spec 10.7). The list is not persisted: after a restart it is rebuilt only when
+    // the same request repeats and gate 4 finds its record known.
+    const context = [];
     for (;;) {
       const attempts = slotAttemptsOf(viewOf(snapshot(), caseId), step.slot);
       const stop = slotStopOf(attempts, slotDef.budget.attempts);
       if (stop !== null) return slotStopOutcome(caseId, step.slot, attempts, stop);
       // The request carries the slot's schema and criteria (spec 10.2 bullet 7), and the coach once there is one.
-      const args = { caseId, step, schema: slotDef.body, criteria: slotDef.criteria };
+      const args = {
+        caseId, step, schema: slotDef.body, criteria: slotDef.criteria,
+        ...(context.length > 0 ? { context: [...context] } : {}),
+      };
       const reply = callPort(ports, 'propose', 'fill', coach === null ? args : { ...args, coach });
       const read = readEnvelope(reply, slotDef, step.targets);
       if (!read.ok) throw new TypeError('propose reply refused: ' + read.problems.join('; '));
       const { envelope } = read;
+      if (envelope.kind === 'tool_request') {
+        const done = examineRequest(run, caseId, step.slot, slotDef, envelope);
+        if (done.status === 'blocked') return blocked(caseId, done.reason);
+        if (done.status === 'refused') {
+          // A refused request past its budget stops the slot, with the same best-attempt outcome as the attempt stop: a refused
+          // request spends no attempt, so without this stop a propose call that keeps asking would loop (U9).
+          if (done.used >= done.limit) {
+            return slotStopOutcome(caseId, step.slot, slotAttemptsOf(viewOf(snapshot(), caseId), step.slot), 'requests');
+          }
+          coach = { criterionId: envelope.request_reason.criterion_id, text: fillCoachText(REQUEST_REFUSED_COACH, { reason: done.reason }) };
+          continue;
+        }
+        // A known or a sent result goes to the next propose call as data, and the request is not a failure.
+        context.push({
+          kind: 'tool_result', tool: envelope.tool, arguments: envelope.arguments,
+          result: done.status === 'known' ? done.known : done.tool_result,
+        });
+        coach = null;
+        continue;
+      }
       if (envelope.kind !== 'answer') return { status: 'waiting', caseId, step, envelope };
       const verdicts = codeCriteria.map((criterion) => ({
         criterion,

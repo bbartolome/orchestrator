@@ -1,0 +1,222 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createEngine } from '../src/engine.js';
+import { openEventRecord } from '../src/event-record.js';
+import { answerStringsOf } from '../src/gauge.js';
+
+// The tool request path of U9 (spec 9.4, 9.6, 10.3 bullets 16 to 18), with fake ports only: a scripted propose role, a fake tool
+// port and a fake gauge. No model call and no network call. The ask_user path is tested in test/request-ask.test.js (commit 5).
+
+const USER = { kind: 'user' };
+const item = (id, { files = [], dependsOn = [], covers = [] } = {}) => ({ id, objective: `do ${id}`, files, dependsOn, covers });
+const answer = (body) => ({ kind: 'answer', body });
+// Passes every plan code criterion (the graph has every file, and r1 is a requirement) and every plan gauge criterion (Yes, quoting
+// the answer's first string).
+const PASSING = answer({ workItems: [item('w1', { files: ['a.js'], covers: ['r1'] })] });
+// A tool request for a plan criterion. Its unknown is the text the necessity gauge must find a quote in.
+const toolReq = (over = {}) => ({
+  kind: 'tool_request',
+  tool: 'search_graph',
+  arguments: { query: 'page' },
+  request_reason: { criterion_id: 'plan_verifiable', unknown: 'current tests' },
+  ...over,
+});
+const yesFor = (body) => ({ verdict: 'Yes', reason: 'needed', quote: answerStringsOf(body)[0] });
+
+function tmpDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-request-paths-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+// A change case in Plan, with requirement r1 approved. The propose role replies in order; the last reply repeats.
+function world(t, {
+  replies,
+  allowlist = [],
+  toolResult = { hits: ['page.js'] },
+  necessity = yesFor,
+  withGauge = true,
+  newRequestId,
+}) {
+  const record = openEventRecord(tmpDir(t));
+  const proposeArgs = [];
+  const toolCalls = [];
+  const judgeCriteria = [];
+  let seq = 0;
+  const ports = {
+    graph: { hasFile: () => true },
+    ontology: { check: () => null },
+    propose: {
+      fill: (arg) => {
+        proposeArgs.push(arg);
+        return replies[Math.min(proposeArgs.length, replies.length) - 1];
+      },
+    },
+    tool: {
+      call: (arg) => {
+        toolCalls.push(arg);
+        return toolResult;
+      },
+    },
+  };
+  if (withGauge) {
+    ports.models = { propose: 'fake-propose', gauge: 'fake-gauge' };
+    ports.gauge = {
+      judge: ({ criterion, answer: body }) => {
+        judgeCriteria.push(criterion.id);
+        const verdict = criterion.id === 'necessity' ? necessity(body) : yesFor(body);
+        return { model: 'fake-gauge', verdict };
+      },
+    };
+  }
+  const engine = createEngine({
+    record,
+    ports,
+    readOnlyTools: allowlist,
+    newRequestId: newRequestId ?? (() => `req-${++seq}`),
+  });
+  record.append({ caseId: 'c1', actor: USER, type: 'change.created', payload: {} });
+  record.append({ caseId: 'c1', actor: USER, type: 'change.accepted', payload: {} });
+  record.append({ caseId: 'c1', actor: { kind: 'system' }, type: 'evidence.slot_filled', payload: { slot: 'requirements', requirementIds: ['r1'] } });
+  const fill = () => engine.submit({ type: 'change.requirements_approved', caseId: 'c1', actor: USER, payload: {} });
+  return { record, engine, fill, proposeArgs, toolCalls, judgeCriteria };
+}
+
+const requestsOf = (record) => record.byCase('c1').filter((e) => e.type === 'evidence.request').map((e) => e.payload);
+const countOf = (record, type) => record.byCase('c1').filter((e) => e.type === type).length;
+const necessityCalls = (record) => record.byCase('c1')
+  .filter((e) => e.type === 'evidence.model_call' && e.payload.input?.criterionId === 'necessity');
+
+describe('U9 tool request path: gate 1 and the coach (spec 9.6 gate 1, 10.3 bullets 17 and 18)', () => {
+  it('with no read-only tool, a tool request is refused at gate 1, coached, and spends no slot attempt (spec 10.3 bullet 17; U9)', (t) => {
+    const w = world(t, { replies: [toolReq(), PASSING] });
+    const result = w.fill();
+    assert.equal(result.ok, true);
+    assert.equal(w.proposeArgs.length, 2, 'the refusal is coached, and the propose role is asked again');
+    assert.equal(w.proposeArgs[1].coach.criterionId, 'plan_verifiable');
+    assert.equal(
+      w.proposeArgs[1].coach.text,
+      'The request was not carried out: search_graph is not a permitted tool in the propose role. ' +
+        'Continue with the known data, or give a better request reason.',
+    );
+    assert.equal(w.toolCalls.length, 0, 'no tool call');
+    assert.equal(countOf(w.record, 'evidence.slot_attempt'), 1, 'only the passing answer is an attempt');
+    const [req] = requestsOf(w.record);
+    assert.equal(req.outcome, 'refused');
+    assert.deepEqual(req.gates, [{ gate: 1, result: 'refuse', detail: 'search_graph is not a permitted tool in the propose role' }]);
+  });
+});
+
+describe('U9 tool request path: a necessary call, a known repeat and the gauge (spec 9.6, 10.3 bullets 16 and 18)', () => {
+  it('a permitted, necessary tool request is called once; its result goes to the next propose call as data; the record holds every gate (U9)', (t) => {
+    const w = world(t, { replies: [toolReq(), PASSING], allowlist: ['search_graph'] });
+    const result = w.fill();
+    assert.equal(result.ok, true);
+    assert.deepEqual(w.toolCalls, [{ caseId: 'c1', tool: 'search_graph', arguments: { query: 'page' } }]);
+    assert.deepEqual(w.proposeArgs[1].context, [
+      { kind: 'tool_result', tool: 'search_graph', arguments: { query: 'page' }, result: { hits: ['page.js'] } },
+    ]);
+    assert.equal(w.proposeArgs[1].coach, undefined, 'a sent request is not a failure, so no coach');
+    const [req] = requestsOf(w.record);
+    assert.equal(req.requestId, 'req-1', 'the record id comes from the seam');
+    assert.equal(req.outcome, 'sent');
+    assert.deepEqual(req.tool_result, { hits: ['page.js'] });
+    assert.deepEqual(req.gates.map((g) => [g.gate, g.result]), [[1, 'pass'], [2, 'pass'], [3, 'pass'], [4, 'not_built'], [5, 'pass']]);
+    assert.equal(req.gates[3].detail, 'no known result in the case file; the code graph is not built (U12)');
+  });
+
+  it('the necessity call is a triage model call, recorded with the fixed criterion id; the request spends no slot attempt (spec 10.2 bullet 12)', (t) => {
+    const w = world(t, { replies: [toolReq(), PASSING], allowlist: ['search_graph'] });
+    w.fill();
+    assert.equal(w.judgeCriteria.filter((id) => id === 'necessity').length, 1);
+    const [call] = necessityCalls(w.record);
+    assert.equal(call.payload.role, 'triage');
+    assert.equal(call.payload.model, 'fake-gauge');
+    assert.deepEqual(call.payload.result, { ok: true });
+    assert.equal(countOf(w.record, 'evidence.slot_attempt'), 1, 'the request is not an attempt; only the passing answer is');
+  });
+
+  it('the same call repeated is known from the record: no second call, and gate 5 is not asked again (spec 9.6 gate 4)', (t) => {
+    const w = world(t, { replies: [toolReq(), toolReq(), PASSING], allowlist: ['search_graph'] });
+    w.fill();
+    assert.equal(w.toolCalls.length, 1, 'the second request is known, so the tool is not called again');
+    assert.equal(necessityCalls(w.record).length, 1, 'gate 5 runs only for the first request');
+    const second = requestsOf(w.record)[1];
+    assert.equal(second.outcome, 'known');
+    assert.deepEqual(second.known, { hits: ['page.js'] });
+    assert.equal(second.gates.at(-1).result, 'known');
+    assert.deepEqual(w.proposeArgs[2].context[0].result, { hits: ['page.js'] }, 'the known result is given to the next propose call');
+  });
+
+  it('a gauge No on necessity refuses the request, with no call and the refusal coach that names the verdict (spec 10.3 bullets 7 and 16)', (t) => {
+    const w = world(t, {
+      replies: [toolReq(), PASSING],
+      allowlist: ['search_graph'],
+      necessity: () => ({ verdict: 'No', reason: 'the page name is not needed', quote: 'current tests' }),
+    });
+    w.fill();
+    assert.equal(w.toolCalls.length, 0);
+    const [req] = requestsOf(w.record);
+    assert.equal(req.outcome, 'refused');
+    assert.deepEqual(req.gates.at(-1), {
+      gate: 5, result: 'refuse', detail: 'the unknown is not shown to be necessary (No): the page name is not needed',
+    });
+    assert.match(w.proposeArgs[1].coach.text, /the unknown is not shown to be necessary \(No\): the page name is not needed/);
+  });
+
+  it('a gauge Not sure on necessity also refuses: Not sure never passes (spec 10.3 bullet 7)', (t) => {
+    const w = world(t, {
+      replies: [toolReq(), PASSING],
+      allowlist: ['search_graph'],
+      necessity: () => ({ verdict: 'Not sure', reason: 'unclear' }),
+    });
+    w.fill();
+    assert.equal(w.toolCalls.length, 0);
+    assert.equal(requestsOf(w.record)[0].outcome, 'refused');
+  });
+
+  it('with no gauge port, a request that reaches gate 5 is blocked with no record and no call (U7 pattern)', (t) => {
+    const w = world(t, { replies: [toolReq()], allowlist: ['search_graph'], withGauge: false });
+    const result = w.fill();
+    assert.equal(result.outcome.status, 'blocked');
+    assert.equal(result.outcome.reason, 'gauge port not configured: necessity');
+    assert.equal(w.toolCalls.length, 0);
+    assert.equal(requestsOf(w.record).length, 0);
+  });
+});
+
+describe('U9 tool request path: the request budget stops the slot (spec 10.3 bullet 11; U9)', () => {
+  it('a refused request past the tool_requests budget stops the slot with its best attempt, and no more propose calls follow (U9)', (t) => {
+    // The plan budget gives 2 tool requests. Each refusal is recorded. The third refused request is past the budget.
+    const w = world(t, { replies: [toolReq(), toolReq(), toolReq(), PASSING] });
+    const result = w.fill();
+    assert.equal(w.proposeArgs.length, 3, 'no fourth propose call after the stop');
+    assert.deepEqual(result.outcome, {
+      status: 'blocked',
+      caseId: 'c1',
+      reason: 'slot requests exhausted: plan',
+      slot: 'plan',
+      bestAttempt: null,
+      criteriaThatFailed: [],
+    });
+    assert.deepEqual(requestsOf(w.record).map((r) => r.outcome), ['refused', 'refused', 'refused']);
+    assert.equal(countOf(w.record, 'evidence.slot_attempt'), 0);
+  });
+
+  it('a refused request inside the budget is coached and the loop goes on (U9)', (t) => {
+    const w = world(t, { replies: [toolReq(), PASSING] });
+    const result = w.fill();
+    assert.equal(result.outcome.status, 'waiting', 'the passing answer after one refusal fills the slot');
+    assert.equal(requestsOf(w.record)[0].outcome, 'refused');
+  });
+});
+
+describe('U9 tool request path: ids (spec 10.3 bullet 18)', () => {
+  it('a request id that is not a non-empty string is refused as a TypeError, as a case id is (U9)', (t) => {
+    const w = world(t, { replies: [toolReq()], allowlist: ['search_graph'], newRequestId: () => '' });
+    assert.throws(() => w.fill(), (err) => err instanceof TypeError && /newRequestId must return a non-empty string/.test(err.message));
+  });
+});

@@ -136,12 +136,6 @@ const NON_ANSWERS = {
     question: 'Which page is meant?',
     request_reason: { criterion_id: 'plan_files_in_graph', unknown: 'the page name' },
   },
-  tool_request: {
-    kind: 'tool_request',
-    tool: 'search_graph',
-    arguments: { query: 'page' },
-    request_reason: { criterion_id: 'plan_files_in_graph', unknown: 'the file list' },
-  },
   not_possible: { kind: 'not_possible', reason: 'The page is not in the context pack.', question: 'Which page is meant?' },
 };
 
