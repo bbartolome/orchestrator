@@ -973,7 +973,7 @@ export function createEngine({
         if (typeof ports?.ontology?.check !== 'function') {
           return { blocked: 'plan_ontology_consistent needs the ontology (U13)' };
         }
-        const why = ports.ontology.check(body);
+        const why = ports.ontology.check(body, caseId);
         if (why === null) return null;
         if (!nonEmpty(why)) throw new TypeError('ontology port check must return null or a non-empty string');
         return { values: { justification: why } };
