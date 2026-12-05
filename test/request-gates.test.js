@@ -223,7 +223,8 @@ describe('U9 request gates: the pure module (spec 9.6, 10.3 bullets 14 to 17; U9
     const other = toolCall({ request_reason: { criterion_id: 'plan_nowhere', unknown: 'x' } });
     const refused = run(other);
     assert.equal(refused.outcome, 'refused');
-    assert.deepEqual(refused.gates.at(-1), { gate: 3, result: 'refuse', detail: 'plan_nowhere is not a criterion of this slot' });
+    assert.deepEqual(refused.gates.at(-1), { gate: 3, result: 'refuse', detail: 'the request reason does not name a criterion of this slot' });
+    assert.ok(!refused.gates.at(-1).detail.includes('plan_nowhere'), 'the model-supplied id is not echoed into the detail');
     assert.equal(run(toolCall()).gates[2].result, 'pass');
   });
 

@@ -62,7 +62,8 @@ function gate2(request, used, limit) {
 // this gate checks the criterion against the slot (see limit (b) above).
 function gate3(request, slotDef) {
   const { criterion_id: id } = request.request_reason;
-  if (!slotDef.criteria.some((c) => c.id === id)) return gateRecord(3, 'refuse', `${id} is not a criterion of this slot`);
+  // The refusal text is fixed: the id is model-supplied, so it is not echoed into the record's detail or the coach (U9).
+  if (!slotDef.criteria.some((c) => c.id === id)) return gateRecord(3, 'refuse', 'the request reason does not name a criterion of this slot');
   return gateRecord(3, 'pass', `${id} is a criterion of this slot`);
 }
 

@@ -352,12 +352,14 @@ describe('U9 request reason: a criterion outside the slot is refused at gate 3, 
     assert.equal(result.ok, true, 'the reply is read, not thrown');
     const [req] = requestsOf(w.record);
     assert.equal(req.outcome, 'refused');
-    assert.deepEqual(req.gates.at(-1), { gate: 3, result: 'refuse', detail: 'no_such_criterion is not a criterion of this slot' });
+    assert.deepEqual(req.gates.at(-1), { gate: 3, result: 'refuse', detail: 'the request reason does not name a criterion of this slot' });
+    assert.equal(w.proposeArgs[1].coach.criterionId, null, 'a criterion that is not this slot\'s is not named in the coach');
     assert.equal(
       w.proposeArgs[1].coach.text,
-      'The request was not carried out: no_such_criterion is not a criterion of this slot. ' +
+      'The request was not carried out: the request reason does not name a criterion of this slot. ' +
         'Continue with the known data, or give a better request reason.',
     );
+    assert.ok(!w.proposeArgs[1].coach.text.includes('no_such_criterion'), 'the model-supplied id is not echoed into the coach');
     assert.equal(countOf(w.record, 'evidence.plan'), 1, 'the next answer fills the plan');
   });
 });

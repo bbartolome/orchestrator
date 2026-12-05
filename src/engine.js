@@ -917,7 +917,9 @@ export function createEngine({
           if (done.used >= done.limit) {
             return slotStopOutcome(caseId, step.slot, slotAttemptsOf(viewOf(snapshot(), caseId), step.slot), 'requests');
           }
-          refusalCoach = { criterionId: envelope.request_reason.criterion_id, text: fillCoachText(REQUEST_REFUSED_COACH, { reason: done.reason }) };
+          // The coach names a criterion only when it is one of this slot: a model-supplied id is never echoed into the coach (U9).
+          const named = slotDef.criteria.some((c) => c.id === envelope.request_reason.criterion_id) ? envelope.request_reason.criterion_id : null;
+          refusalCoach = { criterionId: named, text: fillCoachText(REQUEST_REFUSED_COACH, { reason: done.reason }) };
           continue;
         }
         // A known or a sent result goes to the next propose call as data, and the request is not a failure.
