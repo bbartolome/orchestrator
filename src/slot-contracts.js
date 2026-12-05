@@ -168,6 +168,23 @@ export const NOT_SURE_COACH = deepFreeze({
   placeholders: ['reason'],
 });
 
+// The coach text of a refused request (U9; spec 9.6, the coach after a refusal). It is a fixed text. Its only placeholder is the
+// reason the gate gave. A model never writes it (spec 10.3 bullet 8).
+export const REQUEST_REFUSED_COACH = deepFreeze({
+  text: 'The request was not carried out: {reason}. Continue with the known data, or give a better request reason.',
+  placeholders: ['reason'],
+});
+
+// The gate 5 question (U9; spec 9.6 gate 5, spec 10.3 bullet 16). It is a gauge criterion, and it is not a slot criterion: it is
+// never in a slot's criteria and never counts in a verdict. The judge gets the request as its answer, so the unknown in the
+// request text is what the quote must come from. Only a Yes passes gate 5. A model never writes this text.
+export const NECESSITY_CRITERION = deepFreeze({
+  id: 'necessity',
+  version: 1,
+  kind: 'gauge',
+  question: 'Is the unknown named in this request necessary to check the named slot criterion?',
+});
+
 // ---- Schema language (spec 9.2). A body is checked against a schema node, value by value. ----
 
 // Problems of one schema node. A field entry (isField) also carries a boolean required key.

@@ -2,6 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { ANSWER_MAX_LENGTH, evidenceProblem } from '../src/engine.js';
 import { canonicalJson, requestKey, runGates } from '../src/request-gates.js';
+import { NECESSITY_CRITERION, REQUEST_REFUSED_COACH, SLOT_DEFINITIONS } from '../src/slot-contracts.js';
+import { fillCoachText } from '../src/code-criteria.js';
 
 // U9 request records and answers (spec 9.5, 9.6, 10.3 bullets 14 to 18). The validators are checked here with no model call.
 // The gates, the paths and the answer command have their own test files.
@@ -283,5 +285,27 @@ describe('U9 request gates: the pure module (spec 9.6, 10.3 bullets 14 to 17; U9
       ...base, kind: 'ask_user', question: 'Which page is meant?', reason: question().request_reason,
       key: known.key, gates: known.gates, outcome: 'known', known: known.known,
     }), null);
+  });
+});
+
+// The fixed texts of the request paths (U9; spec 10.3 bullet 8 and bullet 19: the coach texts and criteria are data).
+describe('U9 request texts: the refusal coach and the necessity criterion (spec 9.6, 10.3 bullets 8 and 16; U9)', () => {
+  it('the refusal coach is fixed, frozen, with one placeholder, and fills with the gate reason', () => {
+    assert.equal(Object.isFrozen(REQUEST_REFUSED_COACH), true);
+    assert.deepEqual(REQUEST_REFUSED_COACH.placeholders, ['reason']);
+    assert.equal(
+      fillCoachText(REQUEST_REFUSED_COACH, { reason: 'the tool_requests budget of 2 is used up' }),
+      'The request was not carried out: the tool_requests budget of 2 is used up. ' +
+        'Continue with the known data, or give a better request reason.',
+    );
+  });
+
+  it('the necessity criterion is a gauge criterion that is not one of any slot criteria (decision 1)', () => {
+    assert.equal(Object.isFrozen(NECESSITY_CRITERION), true);
+    assert.equal(NECESSITY_CRITERION.kind, 'gauge');
+    assert.equal(NECESSITY_CRITERION.id, 'necessity');
+    for (const slot of Object.values(SLOT_DEFINITIONS.slots)) {
+      assert.equal(slot.criteria.some((c) => c.id === NECESSITY_CRITERION.id), false);
+    }
   });
 });
