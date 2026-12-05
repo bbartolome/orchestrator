@@ -43,7 +43,7 @@ function fakePorts({ withGauge = false, models = { propose: 'fake-propose', gaug
     triage: {
       choose: ({ candidates }) => {
         calls.choose += 1;
-        return { model: 'fake-triage', choice: candidates[0] };
+        return { model: GAUGE, choice: candidates[0] };
       },
       interpret: () => {
         calls.triage += 1;

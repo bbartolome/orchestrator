@@ -227,6 +227,19 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
     assert.equal(record.byCase('c1').length, 1);
   });
 
+  it('models that are equal at call time block as not configured: no triage call, no model_call, no step (spec 10.2 bullet 11)', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    let asked = 0;
+    const ports = { ...fakePorts(record), triage: { choose: () => { asked += 1; return { model: 'same', choice: TIE[0] }; } } };
+    const engine = createEngine({ record, ports, legalStepsOf: tieRules });
+    // The constructor refuses equal ids, so the ids are made equal after it, as a later change to ports could do.
+    ports.models = { propose: 'same', gauge: 'same' };
+    const result = engine.submit(cmd('change.created', 'c1'));
+    assert.equal(asked, 0);
+    assert.deepEqual(typesOf(result.events), ['change.created']);
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'the triage port or model is not configured' });
+  });
+
   it('a triage port with no choose method gives the same blocked outcome with no throw (interpret path rule)', (t) => {
     const { result } = tieWith(t, {});
     assert.deepEqual(typesOf(result.events), ['change.created']);

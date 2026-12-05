@@ -14,9 +14,10 @@
 // (c) A port that returns malformed output throws TypeError before that entry is written. Earlier
 //     writes in the same step may stay on disk: an evidence.attempt means an attempt started, and
 //     the case state does not change. The step runs again, so the port must be safe to repeat.
-//     This limit applies to the propose and code ports. The tie path (chooseByTriage, U11a) never throws (parent ruling, widening
-//     U11 item 4): a reply that is not an object, has no non-empty model name, or names another model is recorded with result ok false
-//     and a bounded raw copy, and the case is blocked. A triage port or model that is not configured blocks with no call.
+//     This limit applies to the propose and code ports. The tie path (chooseByTriage, U11a) does not throw on a malformed or foreign
+//     reply (parent ruling, widening U11 item 4): a reply that is not an object, has no non-empty model name, or names another model
+//     is recorded with result ok false and a bounded raw copy, and the case is blocked. A triage port or model that is not configured
+//     blocks with no call. A port that itself throws still throws.
 // (d) RESOLVED in U10. change.plan_approved and change.requirements_approved are guarded by slotFilled === true
 //     (case-state.js). After a re-entry into Plan, the old plan's work items are no longer released again, because
 //     the plan must be filled again first. An amendment or a rejection clears slotFilled too (engine.js factsOf).
@@ -864,9 +865,10 @@ export function createEngine({
 
   const stopIfRefused = (caseId, result) => (result.ok ? null : blocked(caseId, result.reason));
 
-  // The model check (U11a; spec 10.2 bullet 11). Both model ids must be non-empty. A reply is from the triage model only when it is an
-  // object whose model is ports.models.gauge and not ports.models.propose. The interpret path and the tie path both use it.
-  const modelsConfigured = () => nonEmpty(ports?.models?.propose) && nonEmpty(ports?.models?.gauge);
+  // The model check (U11a; spec 10.2 bullet 11). Both model ids must be non-empty and differ. A reply is from the triage model only when
+  // it is an object whose model is ports.models.gauge and not ports.models.propose. The interpret path and the tie path both use it.
+  const modelsConfigured = () => nonEmpty(ports?.models?.propose) && nonEmpty(ports?.models?.gauge) &&
+    ports.models.propose !== ports.models.gauge;
   const fromTriageModel = (reply) => reply !== null && typeof reply === 'object' && modelsConfigured() &&
     reply.model === ports.models.gauge && reply.model !== ports.models.propose;
   // The tie path is configured when it has the choose method and both model ids. A missing part blocks with no call (U11a).
