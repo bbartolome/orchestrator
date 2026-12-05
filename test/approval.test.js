@@ -6,6 +6,7 @@ import path from 'node:path';
 import { ANSWER_MAX_LENGTH, createEngine } from '../src/engine.js';
 import { openEventRecord } from '../src/event-record.js';
 import { answerStringsOf } from '../src/gauge.js';
+import { localEgress } from './egress-helper.js';
 
 // U10: the approval commands (spec 7.2, 10.4). Approve is a change transition written by the user; Amend and Reject answer the
 // approval request of Define, Plan and Verify (U10a). Fake ports only: the record is real, and no test makes a model, network or clock call.
@@ -101,7 +102,7 @@ function setup(t, { engineOptions = {}, portOptions = {} } = {}) {
   const dir = tmpDir(t);
   const record = openEventRecord(dir);
   const ports = fakePorts(record, portOptions);
-  const engine = createEngine({ record, ports, ...engineOptions });
+  const engine = createEngine({ egress: localEgress, record, ports, ...engineOptions });
   return { dir, record, ports, engine };
 }
 

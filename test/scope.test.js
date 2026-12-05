@@ -7,6 +7,7 @@ import { CODE_CALL_MAX_TURNS, CODE_WORK_MAX_ATTEMPTS, createEngine } from '../sr
 import { openEventRecord } from '../src/event-record.js';
 import { WORK_AREA, checkToolCall, normalizePath, scopeFiles, workAreaProblem } from '../src/scope.js';
 import * as index from '../src/index.js';
+import { localEgress } from './egress-helper.js';
 
 // U16 Scope (spec 7.4, 10.7 bullets 3 and 4). Pure checks first, then the engine's per-call path. The record is real; the ports
 // are fakes. No network, no model call. Navigator session 771faa89ba2347cd9bcc5e2c44ac3484 decided the rules these tests pin.
@@ -130,7 +131,7 @@ function harness(t, { plan = [item('w1', ['a.js'])], script = [{ call: { tool: '
     },
     tool: { call: (arg) => { log.tool.push(arg); return { ok: true, n: log.tool.length }; } },
   };
-  const engine = createEngine({ record, ports, workArea, ...engineOptions });
+  const engine = createEngine({ egress: localEgress, record, ports, workArea, ...engineOptions });
   seed(record, 'c1', USER, 'change.created');
   seed(record, 'c1', USER, 'change.accepted');
   seed(record, 'c1', SYSTEM, 'evidence.slot_filled', { slot: 'requirements' });

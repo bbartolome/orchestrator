@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createEngine } from '../src/engine.js';
 import { openEventRecord } from '../src/event-record.js';
 import { answerStringsOf } from '../src/gauge.js';
+import { localEgress } from './egress-helper.js';
 
 // The code graph port in the engine (U12; spec 9.5, 9.6, 10.3 bullets 3, 15 and 17, 10.5 bullet 3), with fake ports only: a scripted
 // propose role, a fake graph port, a fake tool port and a fake gauge. No model call and no network call. The helpers are copied from
@@ -83,6 +84,7 @@ function world(t, {
     gauge: { judge: ({ answer: body }) => ({ model: 'fake-gauge', verdict: yesFor(body) }) },
   };
   const engine = createEngine({
+    egress: localEgress,
     record,
     ports,
     ...(allowlist === undefined ? {} : { readOnlyTools: allowlist }),

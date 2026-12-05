@@ -7,6 +7,7 @@ import { createEngine } from '../src/engine.js';
 import { openEventRecord } from '../src/event-record.js';
 import { answerStringsOf } from '../src/gauge.js';
 import { requestKey } from '../src/request-gates.js';
+import { localEgress } from './egress-helper.js';
 
 // The request paths of U9 (spec 9.4, 9.5, 9.6, 10.3 bullets 16 to 18), with fake ports only: a scripted propose role, a fake tool
 // port and a fake gauge. No model call and no network call. The tool request path is at the top; the ask_user path is below it.
@@ -75,6 +76,7 @@ function world(t, {
     };
   }
   const engine = createEngine({
+    egress: localEgress,
     record,
     ports,
     readOnlyTools: allowlist,

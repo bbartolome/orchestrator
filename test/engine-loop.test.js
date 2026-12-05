@@ -7,6 +7,7 @@ import { CODE_WORK_MAX_ATTEMPTS, INTEGRATE_MAX_ATTEMPTS, SELF_CHECK_MAX_RETRIES,
 import { openEventRecord } from '../src/event-record.js';
 import { answerStringsOf } from '../src/gauge.js';
 import { getSlotDefinitions } from '../src/slot-contracts.js';
+import { localEgress } from './egress-helper.js';
 
 // Spec 6, 7.3, 7.4, 9.2, 9.3, 9.4, 10.2, 10.3, 10.8 and 11. The advance loop runs against fake ports; the record is real.
 // U7: the fake gauge answers Yes with a quote from the answer unless a test gives another verdict. A slot with gauge
@@ -103,7 +104,7 @@ function setup(t, { engineOptions = {}, portOptions = {} } = {}) {
   const dir = tmpDir(t);
   const record = openEventRecord(dir);
   const ports = fakePorts(record, portOptions);
-  const engine = createEngine({ record, ports, ...engineOptions });
+  const engine = createEngine({ egress: localEgress, record, ports, ...engineOptions });
   return { dir, record, ports, engine };
 }
 
@@ -230,7 +231,7 @@ describe('engine loop: retries, the Integrate cap and the step budget (spec 9.4,
     const record = openEventRecord(tmpDir(t));
     let runs = 0;
     const ports = { ...fakePorts(record), code: { run: () => { runs += 1; return { done: false, evidence: [] }; } } };
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedPlanned(record, 'c1');
     seed(record, 'c1', USER, 'change.plan_approved');
     // The scope is recorded by a structured command, so the child is in Implement with no fill to run.
@@ -485,7 +486,7 @@ describe('engine loop: release gate and port output (spec 7.4, 10.2, 10.4)', () 
     // gauge pass is tested with a fake gauge port in the U7 gauge describe.
     const record = openEventRecord(tmpDir(t));
     const { ports } = scripted(record, [PASSING]);
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     const result = engine.submit(cmd('change.requirements_approved', 'c1'));
@@ -512,7 +513,7 @@ describe('engine loop: release gate and port output (spec 7.4, 10.2, 10.4)', () 
           : { done: true, evidence: [{ type: 'evidence.plan', payload: { workItems: [] } }] }),
       },
     };
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedPlanned(record, 'c1');
     seed(record, 'c1', USER, 'change.plan_approved');
     // The child is seeded open in Understand; its scope comes from a structured command, since the gauge blocks the fill.
@@ -531,7 +532,7 @@ describe('engine loop: release gate and port output (spec 7.4, 10.2, 10.4)', () 
       ...fakePorts(record),
       propose: { fill: () => answer({ event: 'task.checks_passed', payload: {} }) },
     };
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedPlanned(record, 'c1');
     seed(record, 'c1', USER, 'change.plan_approved');
     assert.throws(
@@ -567,7 +568,7 @@ describe('engine loop: guards, block reasons and restart (spec 10.1, 10.8, 11)',
   it('when no step is legal in a change case with an open child, outcome blocked has the blockReason text (spec 10.8)', (t) => {
     // With no gauge port, the child's scope fill is blocked, so the child stays open in Understand.
     const record = openEventRecord(tmpDir(t));
-    const engine = createEngine({ record, ports: fakePorts(record) });
+    const engine = createEngine({ egress: localEgress, record, ports: fakePorts(record) });
     seedPlanned(record, 'c1');
     const result = engine.submit(cmd('change.plan_approved', 'c1'));
     assert.equal(countOf(record, 'c1', 'task.created'), 0);
@@ -581,7 +582,7 @@ describe('engine loop: guards, block reasons and restart (spec 10.1, 10.8, 11)',
 
   it('a parent does not close while a child is open (NO_OPEN guard via checkEvent; spec 10.1)', (t) => {
     const record = openEventRecord(tmpDir(t));
-    const engine = createEngine({ record, ports: fakePorts(record) });
+    const engine = createEngine({ egress: localEgress, record, ports: fakePorts(record) });
     seedPlanned(record, 'c1');
     engine.submit(cmd('change.plan_approved', 'c1'));
     const before = record.all().length;
@@ -599,14 +600,14 @@ describe('engine loop: guards, block reasons and restart (spec 10.1, 10.8, 11)',
   it('restart: a fresh engine on the same store directory returns the same state, facts and steps (spec 10.1; spec 12 decision 1)', (t) => {
     const dir = tmpDir(t);
     const record = openEventRecord(dir);
-    const engine = createEngine({ record, ports: fakePorts(record) });
+    const engine = createEngine({ egress: localEgress, record, ports: fakePorts(record) });
     engine.submit(cmd('change.created', 'c2'));
     engine.submit(cmd('change.accepted', 'c2'));
     seedPlanned(record, 'c1');
     engine.submit(cmd('change.plan_approved', 'c1'));
     const childId = record.all().find((e) => e.type === 'task.created').caseId;
 
-    const again = createEngine({ record: openEventRecord(dir), ports: fakePorts(record) });
+    const again = createEngine({ egress: localEgress, record: openEventRecord(dir), ports: fakePorts(record) });
     for (const caseId of ['c1', 'c2', childId]) {
       assert.deepEqual(again.state(caseId), engine.state(caseId));
       assert.deepEqual(again.facts(caseId), engine.facts(caseId));
@@ -621,7 +622,7 @@ describe('engine loop: propose envelopes (spec 7.3, 10.2 bullet 8, 10.3)', () =>
   it('a propose reply with no kind makes submit throw TypeError and appends no event from the reply (spec 7.3, 10.2 bullet 8)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const { ports } = scripted(record, [{ body: { requirements: [{ id: 'r1', text: 'The page loads.' }] } }]);
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seed(record, 'c1', USER, 'change.created');
     const before = record.all().length;
     assert.throws(
@@ -636,7 +637,7 @@ describe('engine loop: propose envelopes (spec 7.3, 10.2 bullet 8, 10.3)', () =>
     it(`a ${kind} reply to the plan slot waits with no write; a later fill counts only its own slot attempts, and a non-answer spends none (spec 7.3, 10.2 bullet 8, 10.3; U8)`, (t) => {
       const record = openEventRecord(tmpDir(t));
       const { ports, fillArgs } = scripted(record, [reply, MISSING_FILE], GRAPH_WITHOUT_X);
-      const engine = createEngine({ record, ports });
+      const engine = createEngine({ egress: localEgress, record, ports });
       seedDefine(record, 'c1');
       seedRequirements(record, 'c1');
       // A seeded child is the handle for the second fill. Its event enqueues its parent, and so the parent's Plan is filled again.
@@ -703,7 +704,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
   it('a plan answer that passes its code criteria is blocked when the gauge port is absent, naming the first gauge criterion, with no write (spec 9.3, 10.3; U7)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const { ports, fillArgs } = scripted(record, [PASSING]);
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     const before = record.all().length;
@@ -723,7 +724,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
   it('plan coach loop: the first propose call has no coach; a failed file check is coached with the fixed text; two failing answers for the same criterion stop the slot as no progress (spec 10.3 bullet 12)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const { ports, fillArgs } = scripted(record, [MISSING_FILE], GRAPH_WITHOUT_X);
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     const before = record.all().length;
@@ -759,7 +760,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
       withCycle('ok.js'),
       planReply(item('w1', { files: ['ok.js'], covers: ['r1'] }), item('w2')),
     ], GRAPH_WITHOUT_X);
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     const result = engine.submit(cmd('change.requirements_approved', 'c1'));
@@ -786,7 +787,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
       planReply(item('w1', { files: ['ok.js'] })),
       planReply(item('w1', { files: ['ok.js'], covers: ['r1'] })),
     ], GRAPH_WITHOUT_X);
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     const result = engine.submit(cmd('change.requirements_approved', 'c1'));
@@ -803,7 +804,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
   it('the propose call carries the slot schema and criteria, and the call after a failure also carries the coach (spec 10.2 bullet 7)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const { ports, fillArgs } = scripted(record, [MISSING_FILE, PASSING], GRAPH_WITHOUT_X);
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     engine.submit(cmd('change.requirements_approved', 'c1'));
@@ -821,7 +822,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     it(`plan_files_in_graph: a graph hasFile that returns ${label} makes submit throw TypeError, and the reply writes no plan (spec 10.3 bullet 3)`, (t) => {
       const record = openEventRecord(tmpDir(t));
       const { ports, fillArgs } = scripted(record, [PASSING], { hasFile: makeValue });
-      const engine = createEngine({ record, ports });
+      const engine = createEngine({ egress: localEgress, record, ports });
       seedDefine(record, 'c1');
       seedRequirements(record, 'c1');
       const before = record.all().length;
@@ -839,7 +840,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     const record = openEventRecord(tmpDir(t));
     const { ports, fillArgs } = scripted(record, [PASSING]);
     delete ports.graph;
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     const result = engine.submit(cmd('change.requirements_approved', 'c1'));
@@ -855,7 +856,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     const record = openEventRecord(tmpDir(t));
     const { ports, fillArgs } = scripted(record, [PASSING]);
     delete ports.ontology;
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     const result = engine.submit(cmd('change.requirements_approved', 'c1'));
@@ -873,7 +874,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     const record = openEventRecord(tmpDir(t));
     const { ports, fillArgs } = scripted(record, replies);
     ports.ontology = { check };
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     return { record, engine, fillArgs };
@@ -925,7 +926,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
   it('a blocked criterion beats a failing higher-priority one: the missing file is not coached, and the fill is called once (spec 10.3 bullet 3)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const { ports, fillArgs } = scripted(record, [MISSING_FILE], GRAPH_WITHOUT_X);
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     // U10: the approval needs the requirements slot filled. A legacy fill with no requirementIds is filled but gives no requirements
     // evidence, so the plan check below is still blocked (see the legacy test further down).
@@ -943,7 +944,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
   it('plan_criteria_covered with no requirements evidence is blocked with the U7 reason, and the fill is called once (spec 10.3)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const { ports, fillArgs } = scripted(record, [PASSING]);
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     // U10: the approval needs the requirements slot filled. The legacy fill gives no requirements evidence, so the plan is blocked.
     seed(record, 'c1', SYSTEM, 'evidence.slot_filled', { slot: 'requirements' });
@@ -968,7 +969,7 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
   it('plan_criteria_covered reads the newest requirements evidence: a newer slot_filled with no requirementIds blocks, though an older one has them (spec 9.2, 9.3; U6 review note N1)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const { ports, fillArgs } = scripted(record, [PASSING]);
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     seed(record, 'c1', SYSTEM, 'evidence.slot_filled', { slot: 'requirements' });
@@ -1024,7 +1025,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
         ? { verdict: 'No', reason: 'it names no test', quote: 'The page' }
         : { verdict: 'Yes', reason: 'ok', quote: 'The page' }),
     });
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seed(record, 'c1', USER, 'change.created');
     engine.submit(cmd('change.accepted', 'c1'));
     assert.equal(fillArgs.length, 2);
@@ -1042,7 +1043,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
       withGauge: true,
       gaugeVerdict: () => ({ verdict: 'Not sure', reason: 'the wording is unclear' }),
     });
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seed(record, 'c1', USER, 'change.created');
     const result = engine.submit(cmd('change.accepted', 'c1'));
     assert.deepEqual(result.outcome, {
@@ -1067,7 +1068,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
       withGauge: true,
       gaugeVerdict: () => (n++ === 0 ? { verdict: 'Not sure', reason: 'unclear' } : { verdict: 'Yes', reason: 'ok', quote: 'The page' }),
     });
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seed(record, 'c1', USER, 'change.created');
     engine.submit(cmd('change.accepted', 'c1'));
     assert.equal(fillArgs.length, 2);
@@ -1081,7 +1082,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
       withGauge: true,
       gaugeVerdict: () => (n++ === 0 ? { verdict: 'Yes', reason: 'fine' } : { verdict: 'Yes', reason: 'ok', quote: 'The page' }),
     });
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seed(record, 'c1', USER, 'change.created');
     engine.submit(cmd('change.accepted', 'c1'));
     assert.equal(fillArgs[1].coach.text, NOT_SURE_TEXT('fine'));
@@ -1099,7 +1100,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
         ? { verdict: 'No', reason: 'it names no test', quote: 'Words the answer never said' }
         : { verdict: 'Yes', reason: 'ok', quote: 'The page' }),
     });
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seed(record, 'c1', USER, 'change.created');
     engine.submit(cmd('change.accepted', 'c1'));
     assert.equal(fillArgs[1].coach.text, NOT_SURE_TEXT('it names no test'));
@@ -1118,7 +1119,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
           : { verdict: 'Yes', reason: 'ok', quote: 'do w1' };
       },
     });
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     const result = engine.submit(cmd('change.requirements_approved', 'c1'));
@@ -1142,7 +1143,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
   it('the plan fill with a fake gauge that says Yes writes the plan, then its slot_filled (spec 9.4 write order)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const { ports } = scripted(record, [PASSING], undefined, { withGauge: true });
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     const result = engine.submit(cmd('change.requirements_approved', 'c1'));
@@ -1164,7 +1165,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
   it('a gauge reply from a model other than the configured gauge model throws, with no write to the case', (t) => {
     const record = openEventRecord(tmpDir(t));
     const ports = { ...fakePorts(record, { withGauge: true }), gauge: { judge: () => ({ model: 'other-model', verdict: { verdict: 'Yes', reason: 'ok', quote: 'r1' } }) } };
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seed(record, 'c1', USER, 'change.created');
     assert.throws(() => engine.submit(cmd('change.accepted', 'c1')), /configured gauge model/);
     assert.deepEqual(typesOf(record.byCase('c1')), ['change.created', 'change.accepted']);
@@ -1173,7 +1174,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
   it('an unreadable gauge reply throws after its model_call records ok false, and writes no slot_filled', (t) => {
     const record = openEventRecord(tmpDir(t));
     const ports = { ...fakePorts(record, { withGauge: true }), gauge: { judge: () => ({ model: 'fake-gauge', verdict: { verdict: 'Pass', reason: 'ok', quote: 'r1' } }) } };
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seed(record, 'c1', USER, 'change.created');
     assert.throws(() => engine.submit(cmd('change.accepted', 'c1')), /gauge reply refused/);
     const calls = modelCalls(record, 'c1');
@@ -1186,20 +1187,20 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
   it('equal propose and gauge model ids are refused at construction, before any call (spec 10.2 bullet 11)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const ports = { ...fakePorts(record, { withGauge: true }), models: { propose: 'same', gauge: 'same' } };
-    assert.throws(() => createEngine({ record, ports }), /must differ from the propose model/);
+    assert.throws(() => createEngine({ egress: localEgress, record, ports }), /must differ from the propose model/);
   });
 
   it('a missing gauge model id is refused at construction when the model ids are given', (t) => {
     const record = openEventRecord(tmpDir(t));
     const ports = { ...fakePorts(record, { withGauge: true }), models: { propose: 'fake-propose' } };
-    assert.throws(() => createEngine({ record, ports }), /non-empty strings/);
+    assert.throws(() => createEngine({ egress: localEgress, record, ports }), /non-empty strings/);
   });
 
   it('a gauge port without the model ids blocks the gauge slot with the missing-port reason, and makes no gauge call', (t) => {
     const record = openEventRecord(tmpDir(t));
     const ports = { ...fakePorts(record, { withGauge: true }) };
     delete ports.models;
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seed(record, 'c1', USER, 'change.created');
     const result = engine.submit(cmd('change.accepted', 'c1'));
     assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'gauge port not configured: requirements_testable' });
@@ -1209,7 +1210,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
   it('model ids given with no gauge port also block the gauge slot, with no gauge call and no write', (t) => {
     const record = openEventRecord(tmpDir(t));
     const ports = { ...fakePorts(record), models: { propose: 'fake-propose', gauge: 'fake-gauge' } };
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seed(record, 'c1', USER, 'change.created');
     const result = engine.submit(cmd('change.accepted', 'c1'));
     assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'gauge port not configured: requirements_testable' });
@@ -1227,7 +1228,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
         return { verdict: 'Yes', reason: 'ok', quote: 'do w1' };
       },
     });
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     engine.submit(cmd('change.requirements_approved', 'c1'));
@@ -1250,7 +1251,7 @@ describe('engine loop: the real gauge with a fake gauge port (spec 9.1, 9.3, 9.4
         return { verdict: 'Yes', reason: 'ok', quote: 'do w1' };
       },
     });
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     engine.submit(cmd('change.requirements_approved', 'c1'));
@@ -1314,7 +1315,7 @@ describe('engine loop: slot attempts, the stop, the best attempt and the code_wo
   it('a passing answer is recorded as a passed slot attempt before its plan and slot_filled are written (spec 9.4 write order; U8)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const { ports } = scripted(record, [PASSING], undefined, { withGauge: true });
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     const result = engine.submit(cmd('change.requirements_approved', 'c1'));
@@ -1331,7 +1332,7 @@ describe('engine loop: slot attempts, the stop, the best attempt and the code_wo
       withGauge: true,
       gaugeVerdict: GAUGE_NO_VERIFY,
     });
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     const result = engine.submit(cmd('change.requirements_approved', 'c1'));
@@ -1351,7 +1352,7 @@ describe('engine loop: slot attempts, the stop, the best attempt and the code_wo
       withGauge: true,
       gaugeVerdict: GAUGE_NO_VERIFY,
     });
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     const result = engine.submit(cmd('change.requirements_approved', 'c1'));
@@ -1377,7 +1378,7 @@ describe('engine loop: slot attempts, the stop, the best attempt and the code_wo
     seed(first, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
     const second = openEventRecord(dir);
     const { ports, fillArgs } = scripted(second, [MISSING_FILE], GRAPH_WITHOUT_X);
-    const engine = createEngine({ record: second, ports });
+    const engine = createEngine({ egress: localEgress, record: second, ports });
     // A child event enqueues its parent, so c1 is filled again. The count is 2, so one more answer is asked for.
     engine.submit(cmd('task.abandoned', 'k1', TRIAGE));
     assert.equal(fillArgs.length, 1, 'one answer is asked for, then the third attempt exhausts the budget');
@@ -1390,7 +1391,7 @@ describe('engine loop: slot attempts, the stop, the best attempt and the code_wo
   it('the slot budget reads only evidence.slot_attempt: step attempts in the same state do not count (spec 10.3 bullet 11; U8)', (t) => {
     const record = openEventRecord(tmpDir(t));
     const { ports, fillArgs } = scripted(record, [MISSING_FILE], GRAPH_WITHOUT_X);
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedDefine(record, 'c1');
     seedRequirements(record, 'c1');
     seed(record, 'c1', USER, 'change.requirements_approved');
@@ -1412,7 +1413,7 @@ describe('engine loop: slot attempts, the stop, the best attempt and the code_wo
       seedAttempt(record, caseId, failedAttempt('plan_files_in_graph', ['plan_files_in_graph']));
       return { done: false, evidence: [] };
     } } };
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seedPlanned(record, 'c1');
     seed(record, 'c1', USER, 'change.plan_approved');
     seed(record, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
@@ -1432,7 +1433,7 @@ describe('engine loop: slot attempts, the stop, the best attempt and the code_wo
       seedAttempt(record, caseId, failedAttempt('plan_files_in_graph', ['plan_files_in_graph']));
       return { done: false, evidence: [] };
     } } };
-    const engine = createEngine({ record, ports });
+    const engine = createEngine({ egress: localEgress, record, ports });
     seed(record, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
     seed(record, 'k1', PROPOSE, 'task.scope_recorded');
     seed(record, 'k1', SYSTEM, 'task.change_complete');
@@ -1455,7 +1456,7 @@ describe('engine loop: slot attempts, the stop, the best attempt and the code_wo
     // A restart: a new store instance reads the same events, and a child event asks for c1 to be filled again.
     const second = openEventRecord(dir);
     const { ports, fillArgs } = scripted(second, [PASSING], GRAPH_WITHOUT_X);
-    const engine = createEngine({ record: second, ports });
+    const engine = createEngine({ egress: localEgress, record: second, ports });
     engine.submit(cmd('task.abandoned', 'k1', TRIAGE));
     assert.equal(fillArgs.length, 0, 'the stop is read from the record, so no answer is asked for');
     assert.equal(countOf(second, 'c1', 'evidence.slot_attempt'), 2);
