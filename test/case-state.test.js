@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
+  CLOSURE_REASON,
   CaseStateError,
   applyEvent,
   blockReason,
@@ -101,6 +102,7 @@ const CHANGE_EDGES = [
   ['change.requirements_approved', 'Define', 'Plan', SLOT_FILLED, USER],
   ['change.plan_approved', 'Plan', 'Execute', SLOT_FILLED, USER],
   ['change.task_escalated', 'Execute', 'Plan', {}, SYS],
+  ['change.task_replan', 'Execute', 'Plan', NO_CHILDREN, SYS],
   ['change.tasks_resolved', 'Execute', 'Verify', NO_CHILDREN, SYS],
   ['change.criterion_unmet', 'Verify', 'Plan', { acceptanceEvidence: false }, SYS],
   ['change.outcome_accepted', 'Verify', 'Closed', OUTCOME_PASSES, USER],
@@ -555,6 +557,7 @@ describe('U10 approval actors and guards (spec 10.4 bullets 1 to 3; spec 10.1 bu
   // The three system-only events, each with its state and facts that pass its guard.
   const SYSTEM_ONLY = [
     ['change.task_escalated', 'Execute', {}],
+    ['change.task_replan', 'Execute', NO_CHILDREN],
     ['change.tasks_resolved', 'Execute', NO_CHILDREN],
     ['change.criterion_unmet', 'Verify', { acceptanceEvidence: false }],
   ];
@@ -582,8 +585,8 @@ describe('U10 approval actors and guards (spec 10.4 bullets 1 to 3; spec 10.1 bu
   });
 
   // spec 10.1 bullet 4 (each event records its actor) and spec 10.4 bullet 1 (a model changes a
-  // case only through a proposal): the system alone writes these three events, so a user is refused.
-  it('a user cannot write the three system-only change events', () => {
+  // case only through a proposal): the system alone writes these four events, so a user is refused.
+  it('a user cannot write the four system-only change events', () => {
     for (const [type, from, facts] of SYSTEM_ONLY) {
       const state = stateAt('change', from);
       const event = ev(type, {}, USER);
@@ -591,6 +594,31 @@ describe('U10 approval actors and guards (spec 10.4 bullets 1 to 3; spec 10.1 bu
       assert.deepEqual(checkEvent(state, event, facts), refused(reason));
       throwsCaseState(() => applyEvent(state, event), reason);
     }
+  });
+
+  // The replan entry has the NO_OPEN guard (legal-steps.js executeSteps gives the step only with no open child).
+  it('change.task_replan is refused while a child is open, and offered only with no open child (spec 5.1 line 133; engine.js limit (h))', () => {
+    const state = stateAt('change', 'Execute');
+    const event = ev('change.task_replan', {}, SYS);
+    assert.deepEqual(checkEvent(state, event, { openChildren: 1 }), refused('guard failed for change.task_replan'));
+    assert.deepEqual(checkEvent(state, event, NO_CHILDREN), { ok: true });
+    assert.equal(legalSteps(state, { openChildren: 1 }).includes('change.task_replan'), false);
+    assert.equal(legalSteps(state, NO_CHILDREN).includes('change.task_replan'), true);
+  });
+
+  // The closure reason codes are the spec 11 words, and the table uses them.
+  it('CLOSURE_REASON holds the spec 11 closure reason codes', () => {
+    assert.deepEqual(CLOSURE_REASON, {
+      RESOLVED: 'Resolved',
+      REJECTED: 'Rejected',
+      DUPLICATE: 'Duplicate',
+      WITHDRAWN: 'Withdrawn',
+      NOT_FEASIBLE: 'Not feasible',
+      ESCALATED: 'Escalated',
+      SPLIT: 'Split',
+      ABANDONED: 'Abandoned',
+    });
+    assert.equal(Object.isFrozen(CLOSURE_REASON), true);
   });
 
   // spec 5.1 diagram line 130 (Intake --> Define : accepted) and spec 10.4 bullet 1: the user

@@ -101,7 +101,7 @@
 //     graph half of ask_user is therefore a pass on every miss until rows exist. Labelled (t): (l) to (s) are taken above.
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
+import { CLOSURE_REASON, applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
 import { legalSteps, selectStep } from './legal-steps.js';
 import { NECESSITY_CRITERION, NOT_SURE_COACH, REQUEST_REFUSED_COACH, getSlotDefinitions, readEnvelope } from './slot-contracts.js';
 import { GRAPH_TOOLS, READ_ONLY_TOOLS, requestKey, runGates } from './request-gates.js';
@@ -757,7 +757,13 @@ export function createEngine({
       }
       if (state.state === 'Execute') {
         f.childEscalated = children.some(
-          (c) => c.state.state === 'Closed' && c.state.closure.reason === 'Escalated' &&
+          (c) => c.state.state === 'Closed' && c.state.closure.reason === CLOSURE_REASON.ESCALATED &&
+            c.transitions.at(-1).index > entryIndex,
+        );
+        // Split and Abandoned both replan the parent (spec 5.1 line 133). The closure must come after the entry into Execute.
+        f.childReplan = children.some(
+          (c) => c.state.state === 'Closed' &&
+            (c.state.closure.reason === CLOSURE_REASON.SPLIT || c.state.closure.reason === CLOSURE_REASON.ABANDONED) &&
             c.transitions.at(-1).index > entryIndex,
         );
         f.pendingWorkItem = pendingItems(snap, caseId, entryIndex).length > 0;
