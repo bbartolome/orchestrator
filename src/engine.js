@@ -628,6 +628,124 @@ function slotAttemptsOf(view, slot) {
     .map(({ event }) => event.payload);
 }
 
+// The read model of one case (U21). Each gauge call is a triage model_call whose input has a criterionId (spec 10.3). The output of a refused
+// call is a bounded raw copy, so its verdict, reason and quote may be null. The record is read, never written.
+const gaugeCallOf = (recordIndex, payload) => Object.freeze({
+  recordIndex,
+  criterionId: payload.input.criterionId,
+  criterionVersion: payload.input.criterionVersion,
+  verdict: payload.output?.verdict ?? null,
+  reason: payload.output?.reason ?? null,
+  quote: payload.output?.quote ?? null,
+  result: Object.freeze(structuredClone(payload.result)),
+});
+
+// A gate 5 necessity call judges a request, not an answer (Navigator decision, Q2 amended). Its verdict goes to the request, with the index of
+// the next request record of its slot, or null when none follows (spec 10.3 bullets 16 and 18).
+const requestVerdictOf = (recordIndex, payload, requestIndex) => Object.freeze({
+  recordIndex,
+  slot: payload.input.slot,
+  criterionId: payload.input.criterionId,
+  criterionVersion: payload.input.criterionVersion,
+  verdict: payload.output?.verdict ?? null,
+  reason: payload.output?.reason ?? null,
+  quote: payload.output?.quote ?? null,
+  result: Object.freeze(structuredClone(payload.result)),
+  requestIndex,
+});
+
+// The attempts of one case in event order (U21; spec 10.8 bullet 5). The pairing runs over the whole stream, not the budget filter: each
+// gauge call of a slot goes to the next evidence.slot_attempt of that slot, because the writer appends the call before the attempt (Navigator
+// decision Q2). A gauge call with no later attempt of its slot is unpaired. sinceEntry is the budget test of slotAttemptsOf (index > entryIndex).
+// A necessity call never pairs with an attempt: it goes to requestVerdicts, in event order, as described at requestVerdictOf.
+function attemptsOf(view) {
+  const waiting = new Map();
+  const pendingRequest = new Map();
+  const attempts = [];
+  const requestVerdicts = [];
+  for (const { event, index } of view.evidence) {
+    const { payload } = event;
+    if (event.type === 'evidence.model_call' && payload.role === 'triage' && typeof payload.input?.criterionId === 'string') {
+      if (payload.input.criterionId === NECESSITY_CRITERION.id) {
+        const list = pendingRequest.get(payload.input.slot) ?? [];
+        list.push({ recordIndex: index, payload });
+        pendingRequest.set(payload.input.slot, list);
+      } else {
+        const list = waiting.get(payload.input.slot) ?? [];
+        list.push(gaugeCallOf(index, payload));
+        waiting.set(payload.input.slot, list);
+      }
+    } else if (event.type === 'evidence.request') {
+      for (const { recordIndex, payload: call } of pendingRequest.get(payload.slot) ?? []) {
+        // A necessity call that a refused gate 5 reply left without a request (judgeGauge throws after its model_call) is claimed by the next
+        // request of its slot, as slot gauge calls are claimed by the next attempt. The viewer shows that link; it does not repair it.
+        requestVerdicts.push(requestVerdictOf(recordIndex, call, index));
+      }
+      pendingRequest.delete(payload.slot);
+    } else if (event.type === 'evidence.slot_attempt') {
+      attempts.push(Object.freeze({
+        recordIndex: index,
+        slot: payload.slot,
+        outcome: payload.outcome,
+        failed: Object.freeze([...payload.failed]),
+        coached: payload.coached,
+        answer: payload.answer,
+        verdicts: payload.verdicts === undefined ? null : payload.verdicts,
+        sinceEntry: index > view.entryIndex,
+        gauge: Object.freeze(waiting.get(payload.slot) ?? []),
+      }));
+      waiting.delete(payload.slot);
+    }
+  }
+  for (const list of pendingRequest.values()) {
+    for (const { recordIndex, payload: call } of list) requestVerdicts.push(requestVerdictOf(recordIndex, call, null));
+  }
+  requestVerdicts.sort((a, b) => a.recordIndex - b.recordIndex);
+  const unpaired = [...waiting.values()].flat().sort((a, b) => a.recordIndex - b.recordIndex);
+  return {
+    attempts: Object.freeze(attempts),
+    unpaired: Object.freeze(unpaired),
+    requestVerdicts: Object.freeze(requestVerdicts),
+  };
+}
+
+// The history of one case: each event of the case in record order, with its record index (U21; spec 10.8 bullet 4).
+function historyOf(snap, caseId) {
+  return Object.freeze((snap.byCase.get(caseId) ?? []).map(({ event, index }) => Object.freeze({
+    recordIndex: index,
+    id: event.id,
+    seq: event.seq,
+    caseId: event.caseId,
+    type: event.type,
+    actor: event.actor,
+    payload: event.payload,
+    ts: event.ts,
+  })));
+}
+
+// One node of the case listing (U21). Children are added by the caller. orphan is set by the caller for a task case that no change case claims.
+function caseNodeOf(snap, view) {
+  const { attempts, unpaired, requestVerdicts } = attemptsOf(view);
+  return {
+    caseId: view.caseId,
+    kind: view.state.kind,
+    state: view.state.state,
+    parent: view.state.parent,
+    closure: view.state.state === 'Closed' ? view.state.closure.reason : null,
+    orphan: false,
+    attempts,
+    requestVerdicts,
+    unpairedGauge: unpaired,
+    history: historyOf(snap, view.caseId),
+    children: [],
+  };
+}
+
+// Freezes a node and its children (U21). A node is plain data, so a caller can read it but cannot change the case.
+function freezeNode(node) {
+  return Object.freeze({ ...node, children: Object.freeze(node.children.map(freezeNode)) });
+}
+
 // The requests of one slot and one kind since the entry into the current state (U9). Read from the record only: each item is the
 // payload of one evidence.request, in order. A known request spends no budget: its answer or result is already on the record.
 // Refused, waiting and sent requests all count, so the budget counts every request that was examined and was not known.
@@ -2275,11 +2393,45 @@ export function createEngine({
     return blockJustificationOf(view.state, view.facts, openChildIdsOf(snap, caseId));
   }
 
+  // The read-only view of the cases in the record (U21; spec 4 table row "Read model and viewer"; spec 10.8 bullets 4 and 5). It writes nothing,
+  // calls no model and returns plain, frozen data. A case is an id with a change or task transition. The settings and session streams are not
+  // cases (U19, U20), and an id with only evidence has no kind, so none of them is listed. A child task case nests under its parent by the
+  // childViews rule. A task case that no listed change case claims is listed at the top level with orphan set (spec 10.1: exactly one parent).
+  function caseViews() {
+    const snap = snapshot();
+    const views = new Map();
+    for (const [caseId, entries] of snap.byCase) {
+      if (isSettingsCaseId(caseId) || isSessionCaseId(caseId)) continue;
+      if (!entries.some(({ event }) => isTransition(event.type))) continue;
+      views.set(caseId, viewOf(snap, caseId));
+    }
+    const nodes = new Map([...views.values()].map((view) => [view.caseId, caseNodeOf(snap, view)]));
+    const claimed = new Set();
+    for (const view of views.values()) {
+      if (view.state.kind !== 'change') continue;
+      for (const child of childViews(snap, view.caseId)) {
+        const node = nodes.get(child.caseId);
+        if (node === undefined) continue;
+        nodes.get(view.caseId).children.push(node);
+        claimed.add(child.caseId);
+      }
+    }
+    const top = [];
+    for (const view of views.values()) {
+      if (view.state.kind === 'task' && claimed.has(view.caseId)) continue;
+      const node = nodes.get(view.caseId);
+      if (view.state.kind === 'task') node.orphan = true;
+      top.push(node);
+    }
+    return Object.freeze(top.map(freezeNode));
+  }
+
   // A settings case is not a case (U19, parent condition 5): its state, facts and steps are refused with the named error. A session stream is
   // not a case either (U20): it has no state, no facts, no steps and no resume.
   return Object.freeze({
     submit,
     submitText,
+    caseViews,
     setRepositorySetting,
     resume,
     attachSession,
