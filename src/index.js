@@ -4,5 +4,5 @@ export const APP_NAME = 'orchestrator';
 export { createEngine } from './engine.js';
 export { createGraphPort, makeOverlay, integrateOverlay, GRAPH_QUERY_TOOLS } from './graph-query.js';
 export { applyChanges, createIndex, indexFiles } from './indexer.js';
-export { infer, createOntologyPort } from './inference.js';
+export { infer, createOntologyPort, candidates } from './inference.js';
 export { ONTOLOGY, ONTOLOGY_VERSION, validateOntology } from './ontology.js';
