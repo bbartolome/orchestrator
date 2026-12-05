@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { ANSWER_MAX_LENGTH, evidenceProblem } from '../src/engine.js';
+import { canonicalJson, requestKey, runGates } from '../src/request-gates.js';
 
 // U9 request records and answers (spec 9.5, 9.6, 10.3 bullets 14 to 18). The validators are checked here with no model call.
 // The gates, the paths and the answer command have their own test files.
@@ -145,5 +146,142 @@ describe('U9 answer records: the validator (spec 9.5, 10.7; U9 decision 3)', () 
   it('the answer names its request by requestId, and carries the key of that request (parent condition 2)', () => {
     assert.equal(answerProblem({ ...answer, requestId: '' }), 'requestId must be a non-empty string');
     assert.equal(answerProblem({ ...answer, key: undefined }), 'key must be a non-empty string');
+  });
+});
+
+// The request gates as a pure module (spec 9.6 gates 1 to 4, spec 10.3 bullets 14 to 17; U9). Gate 5 is the engine's, and is
+// tested in test/request-paths.test.js with a fake gauge.
+describe('U9 request gates: the pure module (spec 9.6, 10.3 bullets 14 to 17; U9)', () => {
+  const slotDef = {
+    criteria: [{ id: 'plan_verifiable' }, { id: 'plan_single_purpose' }],
+    budget: { tool_requests: 2, user_questions: 2 },
+  };
+  const question = (over = {}) => ({
+    kind: 'ask_user',
+    question: 'Which page is meant?',
+    request_reason: { criterion_id: 'plan_verifiable', unknown: 'the page name' },
+    ...over,
+  });
+  const toolCall = (over = {}) => ({
+    kind: 'tool_request',
+    tool: 'search_graph',
+    arguments: { query: 'page' },
+    request_reason: { criterion_id: 'plan_verifiable', unknown: 'current tests' },
+    ...over,
+  });
+  // A case file of { event, index } entries, as the engine's view holds them.
+  const caseFile = (...events) => ({ evidence: events.map((event, index) => ({ event, index })) });
+  const ev = (type, payload) => ({ type, payload });
+  const run = (request, over = {}) => runGates({ request, slotDef, view: caseFile(), used: 0, allowlist: ['search_graph'], ...over });
+
+  it('a question key is its criterion and its unknown, not its text (decision 4)', () => {
+    assert.equal(requestKey(question({ question: 'A?' })), requestKey(question({ question: 'B?' })));
+    assert.notEqual(requestKey(question()), requestKey(question({ request_reason: { criterion_id: 'plan_verifiable', unknown: 'x' } })));
+  });
+
+  it('a tool key is the tool and its arguments exactly, with sorted keys, and never the slot (decision 4)', () => {
+    assert.equal(requestKey(toolCall({ arguments: { b: 1, a: 2 } })), requestKey(toolCall({ arguments: { a: 2, b: 1 } })));
+    assert.notEqual(requestKey(toolCall({ arguments: { query: 'page' } })), requestKey(toolCall({ arguments: { query: 'Page' } })));
+    assert.notEqual(requestKey(toolCall()), requestKey(toolCall({ tool: 'read_file' })));
+  });
+
+  it('a question and a tool request never share a key (decision 4)', () => {
+    assert.match(requestKey(question()), /^\["ask_user"/);
+    assert.match(requestKey(toolCall()), /^\["tool_request"/);
+  });
+
+  it('canonicalJson sorts nested object keys, keeps array order and skips undefined object values', () => {
+    assert.equal(canonicalJson({ z: [{ b: 1, a: 2 }], a: undefined, m: 'x' }), '{"m":"x","z":[{"a":2,"b":1}]}');
+    assert.equal(canonicalJson([3, 1]), '[3,1]');
+  });
+
+  it('gate 1: an empty allowlist refuses every tool request; a read-only tool on the allowlist passes (spec 10.3 bullet 17)', () => {
+    const refusedByEmpty = run(toolCall(), { allowlist: [] });
+    assert.equal(refusedByEmpty.outcome, 'refused');
+    assert.deepEqual(refusedByEmpty.gates.map((g) => [g.gate, g.result]), [[1, 'refuse']]);
+    assert.equal(run(toolCall()).gates[0].result, 'pass');
+    assert.equal(run(question(), { allowlist: [] }).gates[0].result, 'pass');
+  });
+
+  it('gate 2: a slot budget used up refuses; a request that counts below the limit passes (spec 10.3 bullet 11)', () => {
+    const full = run(toolCall(), { used: 2 });
+    assert.equal(full.outcome, 'refused');
+    assert.deepEqual(full.gates.at(-1), { gate: 2, result: 'refuse', detail: 'the tool_requests budget of 2 is used up' });
+    assert.equal(run(toolCall(), { used: 1 }).outcome, 'proceed');
+    assert.equal(run(question(), { used: 2 }).gates.at(-1).detail, 'the user_questions budget of 2 is used up');
+  });
+
+  it('gate 2: a question must be one question: one line and at most one question mark', () => {
+    assert.equal(run(question({ question: 'Which page? And which tab?' })).gates.at(-1).detail, 'the question is not one question');
+    assert.equal(run(question({ question: 'A?\nB?' })).gates.at(-1).detail, 'the question is not one question');
+    assert.equal(run(question({ question: 'Which page is meant?' })).outcome, 'proceed');
+  });
+
+  it('gate 3: the named criterion must belong to the slot; another one refuses (spec 10.3 bullet 14)', () => {
+    const other = toolCall({ request_reason: { criterion_id: 'plan_nowhere', unknown: 'x' } });
+    const refused = run(other);
+    assert.equal(refused.outcome, 'refused');
+    assert.deepEqual(refused.gates.at(-1), { gate: 3, result: 'refuse', detail: 'plan_nowhere is not a criterion of this slot' });
+    assert.equal(run(toolCall()).gates[2].result, 'pass');
+  });
+
+  it('gate 4: a known answer in the case file is the known result, and no call is made (spec 9.5)', () => {
+    const answered = caseFile(ev('evidence.answer', { requestId: 'r0', key: requestKey(question()), answer: 'The page is /about.' }));
+    const out = run(question(), { view: answered });
+    assert.equal(out.outcome, 'known');
+    assert.equal(out.known, 'The page is /about.');
+    assert.deepEqual(out.gates.map((g) => g.gate), [1, 2, 3, 4]);
+    assert.equal(out.gates.at(-1).result, 'known');
+  });
+
+  it('gate 4: a known tool result is the stored result of a sent request with the same key; a refused one is not (spec 9.6 gate 4)', () => {
+    const sentBefore = caseFile(ev('evidence.request', {
+      key: requestKey(toolCall()), outcome: 'sent', tool_result: { hits: [] },
+    }));
+    const out = run(toolCall(), { view: sentBefore });
+    assert.equal(out.outcome, 'known');
+    assert.deepEqual(out.known, { hits: [] });
+    const refusedBefore = caseFile(ev('evidence.request', { key: requestKey(toolCall()), outcome: 'refused' }));
+    assert.equal(run(toolCall(), { view: refusedBefore }).outcome, 'proceed');
+  });
+
+  it('gate 4: a waiting or refused request is never known; with no known result the graph gate is recorded as not built (U12)', () => {
+    const waitingBefore = caseFile(ev('evidence.request', { key: requestKey(question()), outcome: 'waiting' }));
+    const out = run(question(), { view: waitingBefore });
+    assert.equal(out.outcome, 'proceed');
+    assert.deepEqual(out.gates.at(-1), {
+      gate: 4, result: 'not_built', detail: 'no known result in the case file; the code graph is not built (U12)',
+    });
+  });
+
+  it('gate 4 reads the whole case file: an answer from any earlier state is still found (spec 3 case file; U9)', () => {
+    const early = caseFile(
+      ev('evidence.answer', { requestId: 'r0', key: requestKey(question()), answer: 'earlier' }),
+      ev('evidence.slot_attempt', { slot: 'plan' }),
+    );
+    assert.equal(run(question(), { view: early }).known, 'earlier');
+  });
+
+  it('a stopped run gives only the gates it ran, and a proceed run gives gates 1 to 4 for gate 5 to follow', () => {
+    assert.deepEqual(run(toolCall(), { allowlist: [] }).gates.map((g) => g.gate), [1]);
+    const proceed = run(question());
+    assert.equal(proceed.outcome, 'proceed');
+    assert.deepEqual(proceed.gates.map((g) => g.gate), [1, 2, 3, 4]);
+  });
+
+  it('the gate list of a run is a valid request record (decisions 1 to 4; the record validator accepts it)', () => {
+    const base = { requestId: 'req-9', slot: 'plan', reason: toolCall().request_reason };
+    const refused = run(toolCall(), { allowlist: [] });
+    assert.equal(evidenceProblem('evidence.request', {
+      ...base, kind: 'tool_request', tool: 'search_graph', args: { query: 'page' }, key: refused.key,
+      gates: refused.gates, outcome: 'refused',
+    }), null);
+    const known = run(question(), {
+      view: caseFile(ev('evidence.answer', { requestId: 'r0', key: requestKey(question()), answer: 'a' })),
+    });
+    assert.equal(evidenceProblem('evidence.request', {
+      ...base, kind: 'ask_user', question: 'Which page is meant?', reason: question().request_reason,
+      key: known.key, gates: known.gates, outcome: 'known', known: known.known,
+    }), null);
   });
 });
