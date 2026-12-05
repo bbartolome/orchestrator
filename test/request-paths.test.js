@@ -392,6 +392,36 @@ describe('U9 coaches: the attempt coach of a failed answer survives a request (s
   });
 });
 
+// The pinned limits (U9; engine header limits (f) and (g)). Each test fixes a behaviour that the header records as a limit.
+describe('U9 limits (f) and (g): pinned behaviour', () => {
+  it('limit (f): a waiting question drops the attempt coach, as a restart does: the Answer starts a fill with no coach', (t) => {
+    const w = world(t, { replies: [missingFile(), question(), PASSING], hasFile: hasAllFiles });
+    w.fill();
+    assert.ok(w.proposeArgs[1].coach, 'the failed attempt is coached on the next call, which asks a question');
+    const result = answerTo(w, 'req-1', 'The page is /about.');
+    assert.equal(result.ok, true);
+    assert.equal(w.proposeArgs[2].coach, undefined, 'the Answer starts a fill with no attempt coach');
+  });
+
+  it('limit (g): a known repeat past a used-up budget is refused at gate 2, and the slot stops', (t) => {
+    const w = world(t, { replies: [question(), otherQuestion(), question(), PASSING] });
+    w.fill(); // Q1 waits: req-1, 1 of 2
+    answerTo(w, 'req-1', 'The page is /about.'); // Q2 waits: req-2, 2 of 2
+    const result = answerTo(w, 'req-2', 'The tab is 2.'); // Q1 again: known at gate 4, but gate 2 runs first
+    assert.deepEqual(result.outcome, {
+      status: 'blocked',
+      caseId: 'c1',
+      reason: 'slot requests exhausted: plan',
+      slot: 'plan',
+      bestAttempt: null,
+      criteriaThatFailed: [],
+    });
+    const last = requestsOf(w.record).at(-1);
+    assert.equal(last.outcome, 'refused');
+    assert.deepEqual(last.gates.at(-1), { gate: 2, result: 'refuse', detail: 'the user_questions budget of 2 is used up' });
+  });
+});
+
 describe('U9 a waiting question is not asked twice (spec 9.5; parent ruling 3)', () => {
   it('a re-run of the case while the question waits returns the same request id, with no second record and no second spend', (t) => {
     const w = world(t, { replies: [question(), question(), PASSING] });

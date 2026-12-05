@@ -26,6 +26,7 @@
 //     carries no model id. A reply from another gauge model throws with no model_call (see judgeGauge).
 // (f) The coach text of a failed attempt is not stored (U8). After a restart, the first propose call for the slot has no
 //     coach. The attempt count and the stop are durable: they are read from evidence.slot_attempt. A fix is a later unit.
+//     A waiting question drops the attempt coach in the same way: the Answer starts a fill with no coach (U9; parent ruling 2).
 // (g) U9 request limits. The gate 4 search reads the case file only: the code graph is not built (U12), so every gate 4
 //     result has the graph half as not_built. The read-only tool allowlist is empty, so every tool request is refused at gate 1
 //     until U12. Gate 3 checks that the criterion belongs to the slot, not that it is open (per-criterion verdicts are not
@@ -33,7 +34,11 @@
 //     a request repeats and gate 4 finds it known. A question's "one question" check is a heuristic (one line, one question mark).
 //     A known request spends no budget. A second known hit on one request key in the same state entry stops the slot as no
 //     progress (U9). The request budget stop is not a record: after a re-advance, the next propose call may write one more
-//     refused request before the stop.
+//     refused request before the stop. A known repeat past a used-up budget is refused at gate 2 and the slot stops, because
+//     gate 2 runs before gate 4 (spec 9.6; parent ruling 1). Example: the user_questions budget is 2, Q1 and Q2 are answered,
+//     and the model asks Q1 again. It is refused with "the user_questions budget of 2 is used up", and the slot stops with
+//     "slot requests exhausted: plan". A question that still waits with the same key returns its request id, with no record
+//     and no spend (U9; parent ruling 3).
 //     Gate 5 uses judgeGauge with the fixed necessity criterion; a stored answer enters a propose call as data (spec 10.7).
 //     The Answer command's closed-case refusal is not tested: a closed case needs the approval path (U10).
 import crypto from 'node:crypto';
