@@ -11,7 +11,7 @@
 // (7) candidates() returns HighImpactFile members only; target is validated and not used (no TargetPackage facts).
 
 import { ONTOLOGY, validateOntology } from './ontology.js';
-import { scopeMembers } from './policy-rules.js';
+import { forbiddenMembers } from './policy-rules.js';
 
 const FILE_PREFIX = 'file:';
 const isAbsent = (v) => v === undefined || v === null;
@@ -111,8 +111,8 @@ export function createOntologyPort({ ontology = ONTOLOGY, sliceFor }) {
       // Runs the inference to check the kinds of the slice; its result does not change the check in U13.
       infer({ facts: slice.facts, evidence: slice.evidence, overlay: slice.overlay, caseState: slice.caseState, ontology });
       const proposed = proposedFiles(body);
-      // The forbidden paths of the case: the membership helper shared with the policy rules (U14, decision a).
-      const forbidden = scopeMembers(slice.scope ?? {}).forbidden;
+      // The forbidden paths of the case: the membership helper shared with the policy rules (U14, decision a). It reads only scope.forbidden.
+      const forbidden = forbiddenMembers(slice.scope ?? {});
       if (!disjoint) return null;
       // The proposal makes each file it changes an InScopeFile; a changed file that is forbidden is an InScopeFile and a ForbiddenFile.
       const clashes = proposed.filter((file) => forbidden.has(file)).sort(byText);

@@ -2,12 +2,14 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeGraph } from '../src/code-graph.js';
 import { makeOverlay } from '../src/graph-query.js';
+import { createOntologyPort } from '../src/inference.js';
 import { ONTOLOGY } from '../src/ontology.js';
 import {
   POLICY_RANK,
   POLICY_RULES,
   POLICY_VERSION,
   evaluatePolicyRules,
+  forbiddenMembers,
   orderPolicyResults,
   scopeMembers,
   validatePolicyRules,
@@ -60,9 +62,21 @@ describe('policy rules: the closed rule set and its loader (spec 8.4; decision d
     assert.throws(() => validatePolicyRules([undeclared], ONTOLOGY), /does not declare/);
   });
 
-  it('the loader refuses a head class outside the ontology and the policy classes, a duplicate id, a bad version and an unknown kind', () => {
+  it('the loader refuses a head class other than BlockedWorkItem, so no rule can derive HighImpactFile', () => {
     const base = rule('policy.block-open-dependency');
-    assert.throws(() => validatePolicyRules([{ ...base, head: { class: 'Nonexistent', var: '?w' } }], ONTOLOGY), /closed set/);
+    assert.throws(() => validatePolicyRules([{ ...base, head: { class: 'HighImpactFile', var: '?w' } }], ONTOLOGY), /head class outside the closed set/);
+    assert.throws(() => validatePolicyRules([{ ...base, head: { class: 'InScopeFile', var: '?w' } }], ONTOLOGY), /head class outside the closed set/);
+  });
+
+  it('the loader refuses a kind that does not match the head (a block result must not rank as a violation)', () => {
+    const block = rule('policy.block-open-dependency');
+    const mandatory = rule('policy.mandatory-rollback');
+    assert.throws(() => validatePolicyRules([{ ...block, kind: 'violation' }], ONTOLOGY), /kind that does not match/);
+    assert.throws(() => validatePolicyRules([{ ...mandatory, kind: 'violation' }], ONTOLOGY), /kind that does not match/);
+  });
+
+  it('the loader refuses a duplicate id, a bad version and an unknown kind', () => {
+    const base = rule('policy.block-open-dependency');
     assert.throws(() => validatePolicyRules([base, base], ONTOLOGY), /used twice/);
     assert.throws(() => validatePolicyRules([{ ...base, version: 0 }], ONTOLOGY), /version/);
     assert.throws(() => validatePolicyRules([{ ...base, kind: 'limit' }], ONTOLOGY), /kind/);
@@ -77,7 +91,7 @@ describe('policy rules: each shipped rule is a closed test (spec 8.4)', () => {
     assert.deepEqual([r.s, r.p, r.o, r.trust, r.rule, r.version, r.kind], [
       'task-1', 'requiresTask', 'WriteRollback', 'evidence', 'policy.mandatory-rollback', 1, 'mandatory',
     ]);
-    assert.match(r.justification, new RegExp(`^policy ${POLICY_VERSION} policy\\.mandatory-rollback v1: \\?f is ${MIGRATION.replace(/[./]/g, '\\$&')}, \\?t is task-1`));
+    assert.ok(r.justification.startsWith(`policy ${POLICY_VERSION} policy.mandatory-rollback v1: ?f is ${MIGRATION}, ?t is task-1`), r.justification);
   });
 
   it('the migration rule gives nothing for an ordinary file, for a migration file that is not in the list, or without an overlay', () => {
@@ -111,36 +125,61 @@ describe('policy rules: each shipped rule is a closed test (spec 8.4)', () => {
   });
 });
 
+describe('policy rules: the overlay of the task case (spec 8.3; spec 10.6 bullet 4)', () => {
+  it('an overlay without a caseId, or with a changes list that is not an array, is refused', () => {
+    assert.throws(() => evaluatePolicyRules({ facts: facts(), overlay: { changes: [{ path: FORBIDDEN }] }, scope }), /caseId/);
+    assert.throws(() => evaluatePolicyRules({ facts: facts(), overlay: { caseId: 't', changes: 'x' }, scope }), /caseId/);
+  });
+
+  it('a plain overlay graph, not an overlay made by makeOverlay, is refused', () => {
+    const plain = makeGraph({ name: 'overlay:t', kind: 'overlay', source: SOURCE, triples: [] });
+    assert.throws(() => evaluatePolicyRules({ facts: facts(), overlay: plain, scope }), /makeOverlay/);
+  });
+
+  it('a change path that is not normalized is refused, so it cannot silently miss a scope list', () => {
+    assert.throws(() => evaluatePolicyRules({ facts: facts(), overlay: { caseId: 't', changes: [{ path: './src/billing/ledger.js' }] }, scope }), TypeError);
+  });
+
+  it('an overlay whose graph is a hint graph is refused (spec 10.6 bullet 4)', () => {
+    const overlay = { caseId: 't', changes: [], graph: { kind: 'hint', triples: [] } };
+    assert.throws(() => evaluatePolicyRules({ facts: facts(), overlay, scope }), /overlay\.graph is an 'overlay' graph/);
+  });
+});
+
 describe('policy rules: the priority between results (decision c; spec 10.6 bullet 9)', () => {
   it('the rank table puts a violation first, then a block, then a mandatory task (lower number is higher priority)', () => {
     assert.deepEqual(POLICY_RANK, { violation: 1, block: 2, mandatory: 3 });
   });
 
-  it('one case with a migration change and a forbidden change gives two results, the violation first; the order does not depend on the input', () => {
+  it('one case with a migration change and a forbidden change gives two results, the violation first', () => {
     const overlay = task([{ path: MIGRATION, content: 'x' }, { path: FORBIDDEN, content: 'y' }]);
     const results = evaluatePolicyRules({ facts: facts(), overlay, scope });
     assert.deepEqual(results.map((r) => r.kind), ['violation', 'mandatory']);
+  });
+
+  it('the order of the overlay changes does not change the results', () => {
+    const forward = evaluatePolicyRules({ facts: facts(), overlay: task([{ path: MIGRATION, content: 'x' }, { path: FORBIDDEN, content: 'y' }]), scope });
     const reversed = evaluatePolicyRules({ facts: facts(), overlay: task([{ path: FORBIDDEN, content: 'y' }, { path: MIGRATION, content: 'x' }]), scope });
-    assert.deepEqual(reversed, results);
+    assert.deepEqual(reversed, forward);
   });
 
-  it('orderPolicyResults sorts a copy: the input is not changed, and every kind comes out in rank order', () => {
-    const items = [
-      { kind: 'mandatory', rule: 'policy.mandatory-rollback', s: 'task-1', p: 'requiresTask', o: 'WriteRollback' },
-      { kind: 'block', rule: 'policy.block-open-dependency', s: 'work:w1', p: 'isA', o: 'BlockedWorkItem' },
-      { kind: 'violation', rule: 'policy.violation-forbidden-file', s: 'task-1', p: 'violates', o: 'ScopePolicy' },
-    ];
-    const before = structuredClone(items);
-    const ordered = orderPolicyResults(items);
-    assert.deepEqual(ordered.map((r) => r.kind), ['violation', 'block', 'mandatory']);
-    assert.deepEqual(items, before);
+  it('orderPolicyResults sorts a copy: the input is not changed, and every kind comes out in rank order from any input order', () => {
+    const block = { kind: 'block', rule: 'policy.block-open-dependency', s: 'work:w1', p: 'isA', o: 'BlockedWorkItem', justification: 'j' };
+    const violation = { kind: 'violation', rule: 'policy.violation-forbidden-file', s: 'task-1', p: 'violates', o: 'ScopePolicy', justification: 'j' };
+    const mandatory = { kind: 'mandatory', rule: 'policy.mandatory-rollback', s: 'task-1', p: 'requiresTask', o: 'WriteRollback', justification: 'j' };
+    const orders = [[block, violation, mandatory], [violation, mandatory, block], [mandatory, block, violation], [block, mandatory, violation]];
+    for (const items of orders) {
+      const before = structuredClone(items);
+      assert.deepEqual(orderPolicyResults(items).map((r) => r.kind), ['violation', 'block', 'mandatory']);
+      assert.deepEqual(items, before);
+    }
   });
 
-  it('a tie within one kind breaks by rule id, then subject, then property, then object', () => {
+  it('a tie within one kind breaks by rule id, then subject, then property, then object, then justification', () => {
     const items = [
-      { kind: 'block', rule: 'policy.z', s: 'a', p: 'isA', o: 'BlockedWorkItem' },
-      { kind: 'block', rule: 'policy.a', s: 'z', p: 'isA', o: 'BlockedWorkItem' },
-      { kind: 'block', rule: 'policy.a', s: 'b', p: 'isA', o: 'BlockedWorkItem' },
+      { kind: 'block', rule: 'policy.z', s: 'a', p: 'isA', o: 'BlockedWorkItem', justification: 'j' },
+      { kind: 'block', rule: 'policy.a', s: 'z', p: 'isA', o: 'BlockedWorkItem', justification: 'j' },
+      { kind: 'block', rule: 'policy.a', s: 'b', p: 'isA', o: 'BlockedWorkItem', justification: 'j' },
     ];
     assert.deepEqual(orderPolicyResults(items).map((r) => `${r.rule}/${r.s}`), ['policy.a/b', 'policy.a/z', 'policy.z/a']);
   });
@@ -161,22 +200,22 @@ describe('policy rules: trust, versions and inputs (spec 10.6 bullets 2, 5 and 9
     }
   });
 
-  it('the same inputs give the same results; the order of the fact triples does not change them', () => {
+  it('the order of the fact triples does not change the results (raw triple arrays, so no graph sorts them first)', () => {
     const triples = [{ s: 'work:w1', p: 'dependsOn', o: 'work:p1' }, { s: 'work:p1', p: 'isA', o: 'OpenWorkItem' }];
     const overlay = task([{ path: MIGRATION, content: 'x' }]);
-    const first = evaluatePolicyRules({ facts: facts(triples), overlay, scope });
-    const again = evaluatePolicyRules({ facts: facts([...triples].reverse()), overlay, scope });
-    assert.deepEqual(again, first);
+    const first = evaluatePolicyRules({ facts: { kind: 'fact', triples }, overlay, scope });
+    const reversed = evaluatePolicyRules({ facts: { kind: 'fact', triples: [...triples].reverse() }, overlay, scope });
+    assert.deepEqual(reversed, first);
     assert.equal(first.length, 2);
   });
 
   it('the inputs are not changed by an evaluation', () => {
-    const triples = [{ s: 'work:w1', p: 'dependsOn', o: 'work:p1' }, { s: 'work:p1', p: 'isA', o: 'OpenWorkItem' }];
+    const graph = facts([{ s: 'work:w1', p: 'dependsOn', o: 'work:p1' }, { s: 'work:p1', p: 'isA', o: 'OpenWorkItem' }]);
     const overlay = task([{ path: FORBIDDEN, content: 'x' }]);
     const sc = { forbidden: [FORBIDDEN], migrations: [MIGRATION] };
-    const before = structuredClone({ triples, sc });
-    evaluatePolicyRules({ facts: facts(triples), overlay, scope: sc });
-    assert.deepEqual({ triples, sc }, before);
+    const before = structuredClone({ graph, overlay, sc });
+    evaluatePolicyRules({ facts: graph, overlay, scope: sc });
+    assert.deepEqual({ graph, overlay, sc }, before);
   });
 
   it('a hint graph is refused, and so is a triple with a hint: hints are not an input (spec 10.6 bullet 4)', () => {
@@ -201,6 +240,14 @@ describe('policy rules: scope membership (decision a; the scope challenge)', () 
     assert.throws(() => scopeMembers({ forbidden: 'src/a.js' }), /scope\.forbidden is an array of paths/);
     assert.throws(() => scopeMembers({ migrations: 'db/m.sql' }), /scope\.migrations is an array of paths/);
     assert.throws(() => scopeMembers({ forbidden: ['../escape.js'] }), TypeError);
+  });
+
+  it('forbiddenMembers reads only scope.forbidden, so the contradiction check does not validate migrations', () => {
+    assert.deepEqual([...forbiddenMembers({ forbidden: ['src/a.js'], migrations: '/abs' })], ['src/a.js']);
+    const port = createOntologyPort({
+      sliceFor: () => ({ facts: makeGraph({ name: 'facts', kind: 'fact', source: SOURCE, triples: [] }), scope: { forbidden: ['src/a.js'], migrations: 'not checked here' } }),
+    });
+    assert.equal(port.check({ workItems: [{ files: ['src/b.js'] }] }, 'c1'), null);
   });
 
   it('a file in both lists gets both results, because the two rules read the same helper', () => {
