@@ -1,7 +1,7 @@
 // Orchestrator entry point. Later units add the engine. U0 only sets the stack.
 
 export const APP_NAME = 'orchestrator';
-export { createEngine } from './engine.js';
+export { createEngine, RemovedOptionError, SettingsCaseError } from './engine.js';
 export { createGraphPort, makeOverlay, integrateOverlay, GRAPH_QUERY_TOOLS } from './graph-query.js';
 export { applyChanges, createIndex, indexFiles } from './indexer.js';
 export { infer, createOntologyPort, candidates } from './inference.js';
@@ -10,3 +10,5 @@ export { POLICY_RULES, POLICY_RANK, POLICY_VERSION, evaluatePolicyRules, forbidd
 export { workItemReady, criteriaHaveEvidence, noBlockerOpen, objectivesHaveTests, noChildOpen, mandatoryTasksDone } from './closed-checks.js';
 export { WORK_AREA, checkToolCall, normalizePath, scopeFiles, workAreaProblem } from './scope.js';
 export { MODEL_ROLES, CONTENT_CLASSES, GUARDED_ARTEFACTS, checkEgress, stripReasoning, toPlainData, checkNoSecrets, canChange } from './data-control.js';
+export { PRESETS, PROFILE_NAMES, KINDS, checkNames, isSettingsCaseId, kindsOf, kindsShapeProblem, profileProblem, repositoryIdProblem, settingProblem, settingsCaseId, validateSetting } from './profiles.js';
+export { SETTINGS_EVENT, createEgressStore, settingsEventProblem } from './egress-store.js';

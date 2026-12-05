@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createEngine, evidenceProblem } from '../src/engine.js';
+import { TEST_REPO } from './egress-helper.js';
 import { openEventRecord } from '../src/event-record.js';
 import { ONTOLOGY_VERSION } from '../src/ontology.js';
 
@@ -44,7 +45,7 @@ describe('evidence.rules_versions: the vocabulary entry (spec 10.6 bullet 2; U14
 
   it('a submitted evidence.rules_versions command is refused before any rule is read: only the engine writes evidence (spec 12 decision 2)', (t) => {
     const record = openEventRecord(tmpDir(t));
-    const engine = createEngine({ record, ports: {} });
+    const engine = createEngine({ repositoryId: TEST_REPO, record, ports: {} });
     const result = engine.submit({ type: 'evidence.rules_versions', caseId: 'c1', actor: SYSTEM, payload: VERSIONS });
     assert.deepEqual(result, { ok: false, reason: 'evidence events are written by the engine only' });
     assert.equal(record.all().length, 0);
@@ -57,8 +58,8 @@ describe('evidence.rules_versions: the vocabulary entry (spec 10.6 bullet 2; U14
     versioned.append({ caseId: 'c1', actor: USER, type: 'change.created', payload: {} });
     versioned.append({ caseId: 'c1', actor: SYSTEM, type: 'evidence.rules_versions', payload: VERSIONS });
     assert.equal(versioned.byCase('c1').at(-1).type, 'evidence.rules_versions');
-    const before = createEngine({ record: plain, ports: {} });
-    const after = createEngine({ record: versioned, ports: {} });
+    const before = createEngine({ repositoryId: TEST_REPO, record: plain, ports: {} });
+    const after = createEngine({ repositoryId: TEST_REPO, record: versioned, ports: {} });
     assert.deepEqual(after.state('c1'), before.state('c1'));
     assert.deepEqual(after.facts('c1'), before.facts('c1'));
   });

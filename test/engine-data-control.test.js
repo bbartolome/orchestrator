@@ -4,13 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createEngine } from '../src/engine.js';
+import { RemovedOptionError, createEngine } from '../src/engine.js';
 import { GUARDED_ARTEFACTS, canChange } from '../src/data-control.js';
 import { openEventRecord } from '../src/event-record.js';
 import { answerStringsOf } from '../src/gauge.js';
 import { legalSteps } from '../src/legal-steps.js';
 import { getSlotDefinitions } from '../src/slot-contracts.js';
-import { localEgress } from './egress-helper.js';
+import { TEST_REPO, localEgress } from './egress-helper.js';
 
 // U17: the engine wiring of the data controls (spec 10.7 bullets 5 to 8). Every port is a fake and the record is real, in a temp
 // directory. No test makes a model, network or clock call. Every secret fixture is built at run time from fragments.
@@ -44,11 +44,20 @@ function tmpDir(t) {
   return dir;
 }
 
+// U19: writes the egress setting of a world through the engine’s own command, in the test body. The engine rebuilds its store when it is
+// created, so a setting written after that goes through setRepositorySetting, the one write path (spec 12.2). The setting is one mixed
+// settings.changed event for TEST_REPO, with the kinds of the fixture. The result must be ok.
+function setSettings(w, egress = localEgress) {
+  const result = w.engine.setRepositorySetting({
+    repositoryId: TEST_REPO, profile: 'mixed', setting: egress.setting, kinds: egress.modelKinds, actor: USER,
+  });
+  assert.equal(result.ok, true, result.reason);
+  return w;
+}
 // A change case engine with fake ports. The propose role replies in order, and the last reply repeats. The gauge answers with
 // gaugeReply, or Yes when none is given. The triage port has the methods of triage, each counted by name in calls.triage. A tie
 // is made with legalStepsOf. The record is real.
 function world(t, {
-  egress,
   proposeReplies = [PASSING],
   gaugeReply = (arg) => ({ model: 'fake-gauge', verdict: yesVerdict(arg.answer) }),
   readOnlyTools,
@@ -91,7 +100,7 @@ function world(t, {
     }]));
   }
   const engine = createEngine({
-    record, ports, egress, readOnlyTools, legalStepsOf, newRequestId: () => `req-${++seq}`,
+    repositoryId: TEST_REPO, record, ports, readOnlyTools, legalStepsOf, newRequestId: () => `req-${++seq}`,
   });
   return { record, engine, calls };
 }
@@ -133,10 +142,10 @@ describe('U17 egress gate: a model-role call is refused without an egress settin
 describe('U17 egress gate: an allowed call is made and writes no refusal (spec 10.7 bullet 5)', () => {
   it('with a cloud setting that lists every class and cloud kinds, the calls are made and no refusal is written', (t) => {
     const w = world(t, {
-      egress: {
+    });
+    setSettings(w, {
         setting: { cloud: ['repository', 'user', 'case'] },
         modelKinds: { triage: 'cloud', gauge: 'cloud', propose: 'cloud', code: 'cloud' },
-      },
     });
     const result = accept(w);
     assert.equal(result.outcome.status, 'waiting');
@@ -150,10 +159,10 @@ describe('U17 egress gate: an allowed call is made and writes no refusal (spec 1
 describe('U17 egress gate: a cloud setting that lacks a class refuses the call that sends it (spec 10.7 bullet 5)', () => {
   it('a gauge call sends the user class, so a setting that lists only repository refuses the slot at the pre-flight: one refusal, and no port is called', (t) => {
     const w = world(t, {
-      egress: {
+    });
+    setSettings(w, {
         setting: { cloud: ['repository'] },
         modelKinds: { triage: 'cloud', gauge: 'cloud', propose: 'local', code: 'cloud' },
-      },
     });
     const result = accept(w);
     assert.equal(w.calls.propose.length, 0, 'the gauge pre-flight refuses before the propose call');
@@ -165,8 +174,10 @@ describe('U17 egress gate: a cloud setting that lacks a class refuses the call t
   });
 });
 
-describe('U17 egress option: a malformed option is refused at construction (spec 10.7 bullet 5)', () => {
-  it('createEngine throws TypeError for each malformed egress option, before any call', (t) => {
+// U19 (parent condition 3). The per-engine egress option is removed. Each old malformed shape is still refused, and now every egress
+// option is refused with the named error RemovedOptionError, a well-formed one too. This is stricter than the old test (TypeError).
+describe('U19 removed egress option: any egress option is refused with a named error (spec 10.7 bullet 5)', () => {
+  it('createEngine throws RemovedOptionError for each old malformed egress option, and for a well-formed one, before any call', (t) => {
     const record = openEventRecord(tmpDir(t));
     const setting = { cloud: [] };
     const malformed = [
@@ -176,9 +187,13 @@ describe('U17 egress option: a malformed option is refused at construction (spec
       { modelKinds: { triage: 'local' } },
       'local',
       null,
+      { setting, modelKinds: { triage: 'local', gauge: 'local', propose: 'local', code: 'local' } },
     ];
     for (const egress of malformed) {
-      assert.throws(() => createEngine({ record, ports: {}, egress }), TypeError);
+      assert.throws(
+        () => createEngine({ record, ports: {}, repositoryId: TEST_REPO, egress }),
+        (err) => err instanceof RemovedOptionError && err.name === 'RemovedOptionError',
+      );
     }
   });
 });
@@ -188,10 +203,10 @@ describe('U17 reasoning text stays out of the case file (spec 10.7 bullet 8)', (
   // is kept for a triage reply that is foreign or malformed, so the reasoning key is put in that reply.
   it('a triage reply from another model that carries reasoning text keeps no such text in its raw model call record', (t) => {
     const w = world(t, {
-      egress: localEgress,
       legalStepsOf: tieRules,
       triage: { choose: () => ({ model: 'fake-other', choice: TIE[0], reasoning: 'secret thoughts' }) },
     });
+    setSettings(w, localEgress);
     const result = w.engine.submit(cmd('change.created', 'c1'));
     assert.equal(result.outcome.status, 'blocked', 'a reply from another model blocks the case');
     const [call] = eventsOf(w.record, 'c1', 'evidence.model_call');
@@ -203,11 +218,11 @@ describe('U17 reasoning text stays out of the case file (spec 10.7 bullet 8)', (
 
   it('a tool result with a key named thinking is stored unchanged: the tool path is not stripped', (t) => {
     const w = world(t, {
-      egress: localEgress,
       readOnlyTools: ['read_file'],
       proposeReplies: [toolRequest(), PASSING],
       toolResult: { thinking: 'hidden step', hits: ['page.js'] },
     });
+    setSettings(w, localEgress);
     accept(w);
     assert.equal(w.calls.tool.length, 1, 'the tool port is called once');
     const sent = eventsOf(w.record, 'c1', 'evidence.request').map((e) => e.payload).find((p) => p.outcome === 'sent');
@@ -219,10 +234,10 @@ describe('U17 prompt injection: answer text is data and the verdict is the struc
   it('the answer reaches the gauge only under the key answer, the argument keys are exact, the criterion is unchanged, and a No verdict is a No', (t) => {
     const body = requirementsBody(INJECTION);
     const w = world(t, {
-      egress: localEgress,
       proposeReplies: [{ kind: 'answer', body }],
       gaugeReply: () => ({ model: 'fake-gauge', verdict: { verdict: 'No', reason: 'not stated', quote: INJECTION } }),
     });
+    setSettings(w, localEgress);
     accept(w);
     const [first] = w.calls.gauge;
     assert.deepEqual(Object.keys(first).sort(), ['answer', 'caseId', 'criterion', 'slot']);
@@ -240,7 +255,8 @@ describe('U17 prompt injection: answer text is data and the verdict is the struc
 
 describe('U17 secret check at append (spec 10.7 bullet 6)', () => {
   it('a pasted secret in an answer is refused at append: the submit reports a blocked case with reason secret_in_payload, and no answer is written', (t) => {
-    const w = world(t, { egress: localEgress, proposeReplies: [question()] });
+    const w = world(t, { proposeReplies: [question()] });
+    setSettings(w, localEgress);
     const waiting = accept(w);
     assert.equal(waiting.outcome.status, 'waiting');
     const requestId = waiting.outcome.requestId;
@@ -251,7 +267,8 @@ describe('U17 secret check at append (spec 10.7 bullet 6)', () => {
   });
 
   it('a pasted secret in an amendment is refused at append in the same way, and no amendment is written', (t) => {
-    const w = world(t, { egress: localEgress });
+    const w = world(t);
+    setSettings(w, localEgress);
     const waiting = accept(w);
     assert.equal(waiting.outcome.status, 'waiting');
     assert.equal(waiting.outcome.step.action, 'ask_approval');
@@ -313,7 +330,7 @@ const REASONING = 'reasoning text kept out of the case file';
 const workItem = (id, files) => ({ id, objective: `do ${id}`, files, dependsOn: [], covers: [] });
 
 // The code port has run, and next unless next is false (then the Implement step uses run). Each call is counted in calls.
-function codeWorld(t, script, { egress = localEgress, next = true, codeWorkMaxAttempts, runReply = { done: false, evidence: [] } } = {}) {
+function codeWorld(t, script, { next = true, codeWorkMaxAttempts, runReply = { done: false, evidence: [] } } = {}) {
   const record = openEventRecord(tmpDir(t));
   const calls = { tool: [], run: 0, next: 0 };
   let cursor = 0;
@@ -344,7 +361,7 @@ function codeWorld(t, script, { egress = localEgress, next = true, codeWorkMaxAt
       },
     },
   };
-  const engine = createEngine({ egress, record, ports, codeWorkMaxAttempts });
+  const engine = createEngine({ repositoryId: TEST_REPO, record, ports, codeWorkMaxAttempts });
   const seed = (caseId, actor, type, payload = {}) => record.append({ caseId, actor, type, payload });
   seed('c1', USER, 'change.created');
   seed('c1', USER, 'change.accepted');
@@ -361,6 +378,7 @@ describe('U17 code.next: a tool-call argument is data, and only the reply is str
   it('a tool-call argument named thoughts reaches tool.call unchanged', (t) => {
     const args = { path: 'a.js', thoughts: 'the edit to make' };
     const w = codeWorld(t, [{ call: { tool: 'edit', arguments: args } }, { done: true, evidence: [] }]);
+    setSettings(w, localEgress);
     w.engine.submit(cmd('task.scope_recorded', 'k1', ROLE_PROPOSE));
     assert.equal(w.calls.tool.length, 1, 'the tool port is called once');
     assert.deepEqual(w.calls.tool[0].arguments, args);
@@ -369,6 +387,7 @@ describe('U17 code.next: a tool-call argument is data, and only the reply is str
   it('a key named cot deeper inside call.arguments is kept in tool.call', (t) => {
     const args = { path: 'a.js', options: { nested: { cot: 'kept as data' } } };
     const w = codeWorld(t, [{ call: { tool: 'edit', arguments: args } }, { done: true, evidence: [] }]);
+    setSettings(w, localEgress);
     w.engine.submit(cmd('task.scope_recorded', 'k1', ROLE_PROPOSE));
     assert.equal(w.calls.tool.length, 1, 'the tool port is called once');
     assert.deepEqual(w.calls.tool[0].arguments, args);
@@ -379,7 +398,8 @@ describe('U17 a reply that cannot be stripped is recorded as unreadable, with no
   it('a cyclic triage reply with a thinking property: one model_call with ok false and the marker, and no event holds the reasoning', (t) => {
     const reply = { model: 'fake-gauge', candidates: [], thinking: REASONING };
     reply.self = reply;
-    const w = world(t, { egress: localEgress, triageReply: reply });
+    const w = world(t, { triageReply: reply });
+    setSettings(w, localEgress);
     w.record.append({ caseId: 'c1', actor: USER, type: 'change.created', payload: {} });
     const result = w.engine.submitText({ caseId: 'c1', actor: USER, text: 'x' });
     assert.equal(result.ok, true);
@@ -405,7 +425,8 @@ const BLOCKED_EGRESS = { status: 'blocked', reason: 'egress_denied' };
 
 describe('U17 egress refusal at each gated site: the port is not called, one refusal is written, and the step is blocked (spec 10.7 bullet 5)', () => {
   it('triage.choose on a tie is refused under a cloud setting with no classes', (t) => {
-    const w = world(t, { egress: denyAll, legalStepsOf: tieRules, triage: { choose: () => ({ model: 'fake-gauge', choice: TIE[0] }) } });
+    const w = world(t, { legalStepsOf: tieRules, triage: { choose: () => ({ model: 'fake-gauge', choice: TIE[0] }) } });
+    setSettings(w, denyAll);
     const result = w.engine.submit(cmd('change.created', 'c1'));
     assert.equal(w.calls.triage.length, 0, 'the triage port is not called');
     assert.deepEqual(refusalOf(w.record, 'c1'), { role: 'triage', reason: 'egress_denied', classes: ['case'] });
@@ -413,7 +434,8 @@ describe('U17 egress refusal at each gated site: the port is not called, one ref
   });
 
   it('triage.interpret on free text is refused: submitText reports the reason, and no triage call is made', (t) => {
-    const w = world(t, { egress: denyAll, triage: { interpret: () => ({ model: 'fake-gauge', candidates: [] }) } });
+    const w = world(t, { triage: { interpret: () => ({ model: 'fake-gauge', candidates: [] }) } });
+    setSettings(w, denyAll);
     w.record.append({ caseId: 'c1', actor: USER, type: 'change.created', payload: {} });
     const result = w.engine.submitText({ caseId: 'c1', actor: USER, text: 'please continue' });
     assert.equal(w.calls.triage.length, 0, 'the triage port is not called');
@@ -422,7 +444,8 @@ describe('U17 egress refusal at each gated site: the port is not called, one ref
   });
 
   it('propose.fill is refused when the propose model is cloud and the setting lists no class; the local gauge passes the pre-flight', (t) => {
-    const w = world(t, { egress: proposeDenied });
+    const w = world(t);
+    setSettings(w, proposeDenied);
     const result = accept(w);
     assert.equal(w.calls.propose.length, 0, 'the propose port is not called');
     assert.equal(w.calls.gauge.length, 0, 'the gauge port is not called');
@@ -431,7 +454,8 @@ describe('U17 egress refusal at each gated site: the port is not called, one ref
   });
 
   it('code.run is refused under a cloud code model with no classes listed', (t) => {
-    const w = codeWorld(t, [], { egress: codeDenied, next: false });
+    const w = codeWorld(t, [], { next: false });
+    setSettings(w, codeDenied);
     const result = w.engine.submit(cmd('task.scope_recorded', 'k1', ROLE_PROPOSE));
     assert.equal(w.calls.run, 0, 'the code port run is not called');
     assert.deepEqual(refusalOf(w.record, 'k1'), { role: 'code', reason: 'egress_denied', classes: ['repository', 'case'] });
@@ -439,7 +463,8 @@ describe('U17 egress refusal at each gated site: the port is not called, one ref
   });
 
   it('code.next is refused in the per-call path under the same setting', (t) => {
-    const w = codeWorld(t, [{ done: true, evidence: [] }], { egress: codeDenied });
+    const w = codeWorld(t, [{ done: true, evidence: [] }]);
+    setSettings(w, codeDenied);
     const result = w.engine.submit(cmd('task.scope_recorded', 'k1', ROLE_PROPOSE));
     assert.equal(w.calls.next, 0, 'the code port next is not called');
     assert.equal(w.calls.tool.length, 0, 'no tool call is made');
@@ -452,7 +477,8 @@ describe('U17 egress refusal at each gated site: the port is not called, one ref
 // refusal and no attempt, is not requeued, and blocks the case with the gate's reason.
 describe('U17 a refused code call writes no attempt and is not requeued (spec 10.7 bullet 5)', () => {
   it('code.run: one submit makes no code port call, writes no evidence.attempt, writes one refusal, and blocks the case', (t) => {
-    const w = codeWorld(t, [], { egress: codeDenied, next: false });
+    const w = codeWorld(t, [], { next: false });
+    setSettings(w, codeDenied);
     const result = w.engine.submit(cmd('task.scope_recorded', 'k1', ROLE_PROPOSE));
     assert.equal(w.calls.run, 0, 'the code port run is not called');
     assert.equal(eventsOf(w.record, 'k1', 'evidence.attempt').length, 0, 'no attempt is written for the refused step');
@@ -461,7 +487,8 @@ describe('U17 a refused code call writes no attempt and is not requeued (spec 10
   });
 
   it('code.next: one submit makes no code port call, writes no evidence.attempt, writes one refusal, and blocks the case', (t) => {
-    const w = codeWorld(t, [{ done: true, evidence: [] }], { egress: codeDenied });
+    const w = codeWorld(t, [{ done: true, evidence: [] }]);
+    setSettings(w, codeDenied);
     const result = w.engine.submit(cmd('task.scope_recorded', 'k1', ROLE_PROPOSE));
     assert.equal(w.calls.next, 0, 'the code port next is not called');
     assert.equal(eventsOf(w.record, 'k1', 'evidence.attempt').length, 0, 'no attempt is written for the refused step');
@@ -470,7 +497,8 @@ describe('U17 a refused code call writes no attempt and is not requeued (spec 10
   });
 
   it('a later submit with the same setting writes no second refusal and no attempt, makes no port call, and gives the same reason', (t) => {
-    const w = codeWorld(t, [], { egress: codeDenied, next: false });
+    const w = codeWorld(t, [], { next: false });
+    setSettings(w, codeDenied);
     const first = w.engine.submit(cmd('task.scope_recorded', 'k1', ROLE_PROPOSE));
     // In Implement the only legal command for the child is task.change_complete, which moves it to SelfCheck. There the code call is a
     // null-target step again, so this submit runs the pre-check a second time on the same case.
@@ -484,7 +512,8 @@ describe('U17 a refused code call writes no attempt and is not requeued (spec 10
   });
 
   it('a refused call spends no code work attempt: with a cap of 1, both refused submits end on the egress reason, and the cap is not reached (spec 10.3 bullet 11; U8)', (t) => {
-    const w = codeWorld(t, [], { egress: codeDenied, next: false, codeWorkMaxAttempts: 1 });
+    const w = codeWorld(t, [], { next: false, codeWorkMaxAttempts: 1 });
+    setSettings(w, codeDenied);
     const first = w.engine.submit(cmd('task.scope_recorded', 'k1', ROLE_PROPOSE));
     const second = w.engine.submit(cmd('task.change_complete', 'k1', ROLE_PROPOSE));
     assert.deepEqual(first.outcome, { ...BLOCKED_EGRESS, caseId: 'k1' });
@@ -498,7 +527,8 @@ describe('U17 a refused code call writes no attempt and is not requeued (spec 10
 // code and gauge sites above.
 describe('U17 egress refusal is written once per case, role and reason (spec 10.7 bullet 5)', () => {
   it('two submitText calls on one case under a refusing triage setting write exactly one triage refusal, and no triage call is made', (t) => {
-    const w = world(t, { egress: denyAll, triage: { interpret: () => ({ model: 'fake-gauge', candidates: [] }) } });
+    const w = world(t, { triage: { interpret: () => ({ model: 'fake-gauge', candidates: [] }) } });
+    setSettings(w, denyAll);
     w.record.append({ caseId: 'c1', actor: USER, type: 'change.created', payload: {} });
     const first = w.engine.submitText({ caseId: 'c1', actor: USER, text: 'please continue' });
     const second = w.engine.submitText({ caseId: 'c1', actor: USER, text: 'please continue' });
@@ -512,7 +542,8 @@ describe('U17 egress refusal is written once per case, role and reason (spec 10.
   // refused by the rules. So the case holds the refusal first, and the amendment reaches the same gate.
   it('a propose refusal that the case already holds is not written again when an amendment reaches the same gate', (t) => {
     const userlessPropose = { setting: { cloud: ['repository', 'case'] }, modelKinds: { triage: 'local', gauge: 'local', propose: 'cloud', code: 'local' } };
-    const w = world(t, { egress: userlessPropose });
+    const w = world(t);
+    setSettings(w, userlessPropose);
     accept(w);
     const earlier = { role: 'propose', reason: 'egress_denied', classes: ['repository', 'case', 'user'] };
     w.record.append({ caseId: 'c1', actor: SYSTEM, type: 'evidence.egress_refused', payload: earlier });
@@ -528,7 +559,8 @@ describe('U17 gauge pre-flight: a slot with gauge criteria sends its gauge conte
   const GAUGE_REFUSAL = { role: 'gauge', reason: 'egress_denied', classes: ['repository', 'user', 'case'] };
 
   it('a cloud gauge whose setting lacks the user class blocks the slot before propose, over three submits, with one refusal', (t) => {
-    const w = world(t, { egress: gaugeLacksUser });
+    const w = world(t);
+    setSettings(w, gaugeLacksUser);
     w.record.append({ caseId: 'c1', actor: USER, type: 'change.created', payload: {} });
     const first = w.engine.submit(cmd('change.accepted', 'c1'));
     const second = w.engine.submit(cmd('change.accepted', 'c1'));
@@ -542,7 +574,8 @@ describe('U17 gauge pre-flight: a slot with gauge criteria sends its gauge conte
   });
 
   it('the pre-flight writes no second refusal when the case already has one with the same role and reason', (t) => {
-    const w = world(t, { egress: gaugeLacksUser });
+    const w = world(t);
+    setSettings(w, gaugeLacksUser);
     w.record.append({ caseId: 'c1', actor: USER, type: 'change.created', payload: {} });
     w.record.append({ caseId: 'c1', actor: SYSTEM, type: 'evidence.egress_refused', payload: GAUGE_REFUSAL });
     const result = w.engine.submit(cmd('change.accepted', 'c1'));
@@ -556,7 +589,8 @@ describe('U17 propose classes: the user class is sent only when the context hold
   const toolsOnly = { setting: { cloud: ['repository', 'case'] }, modelKinds: { triage: 'local', gauge: 'local', propose: 'cloud', code: 'local' } };
 
   it('a context of tool results only passes a setting that lists repository and case', (t) => {
-    const w = world(t, { egress: toolsOnly, proposeReplies: [toolRequest(), PASSING], readOnlyTools: ['read_file'] });
+    const w = world(t, { proposeReplies: [toolRequest(), PASSING], readOnlyTools: ['read_file'] });
+    setSettings(w, toolsOnly);
     const result = accept(w);
     assert.equal(w.calls.propose.length, 2, 'both propose calls are made');
     assert.equal(eventsOf(w.record, 'c1', 'evidence.egress_refused').length, 0, 'no refusal is written');
@@ -564,7 +598,8 @@ describe('U17 propose classes: the user class is sent only when the context hold
   });
 
   it('a context with a user answer refuses propose: the user class is missing from the setting', (t) => {
-    const w = world(t, { egress: toolsOnly, proposeReplies: [question()] });
+    const w = world(t, { proposeReplies: [question()] });
+    setSettings(w, toolsOnly);
     const requestId = accept(w).outcome.requestId;
     const result = w.engine.submit(cmd('answer', 'c1', USER, { requestId, answer: 'The start page.' }));
     assert.equal(w.calls.propose.length, 1, 'the second propose call is refused');
@@ -576,7 +611,8 @@ describe('U17 propose classes: the user class is sent only when the context hold
 describe('U17 strip: reasoning keys are removed before a reply is recorded or read (spec 10.7 bullet 8)', () => {
   it('a malformed triage reply with a reasoning key leaves no reasoning text in its model call', (t) => {
     const reply = { model: 'fake-gauge', reasoning: 'secret thoughts', candidates: 'not a list' };
-    const w = world(t, { egress: localEgress, triageReply: reply });
+    const w = world(t, { triageReply: reply });
+    setSettings(w, localEgress);
     w.record.append({ caseId: 'c1', actor: USER, type: 'change.created', payload: {} });
     const result = w.engine.submitText({ caseId: 'c1', actor: USER, text: 'x' });
     assert.equal(result.ok, true);
@@ -587,7 +623,8 @@ describe('U17 strip: reasoning keys are removed before a reply is recorded or re
 
   it('a propose reply with a thinking key beside its body is read without that key, and the key is not recorded', (t) => {
     const reply = { kind: 'answer', body: requirementsBody('The page loads.'), thinking: 'secret thoughts' };
-    const w = world(t, { egress: localEgress, proposeReplies: [reply] });
+    const w = world(t, { proposeReplies: [reply] });
+    setSettings(w, localEgress);
     const result = accept(w);
     assert.equal(result.outcome.step.action, 'ask_approval');
     assert.equal(JSON.stringify(w.record.all()).includes('secret thoughts'), false);
@@ -596,7 +633,8 @@ describe('U17 strip: reasoning keys are removed before a reply is recorded or re
 
 describe('U17 secret at append: the case is blocked, one refusal is recorded, and no fixture is stored (spec 10.7 bullet 6)', () => {
   it('a user answer with the synthetic key blocks the case; one secret_refused is written; a second submit adds none', (t) => {
-    const w = world(t, { egress: localEgress, proposeReplies: [question()] });
+    const w = world(t, { proposeReplies: [question()] });
+    setSettings(w, localEgress);
     const requestId = accept(w).outcome.requestId;
     const answer = cmd('answer', 'c1', USER, { requestId, answer: `the key is ${SECRET}` });
     const first = w.engine.submit(answer);
@@ -622,7 +660,7 @@ const FREE_TEXT_CLEAN = 'please continue with the start page';
 function freeTextWorld(t) {
   const texts = [];
   const triage = { interpret: (arg) => { texts.push(arg.text); return { model: 'fake-gauge', candidates: [] }; } };
-  const w = world(t, { egress: USER_ALLOWED, triage });
+  const w = world(t, { triage });
   w.record.append({ caseId: 'c1', actor: USER, type: 'change.created', payload: {} });
   return { ...w, texts };
 }
@@ -663,6 +701,7 @@ describe('U17 secret in free text: no triage call is made, one refusal is writte
 
   it('a clean resubmit of the same case proceeds: the triage port is called once, with the clean text', (t) => {
     const w = freeTextWorld(t);
+    setSettings(w, USER_ALLOWED);
     w.engine.submitText({ caseId: 'c1', actor: USER, text: `the key is ${SECRET}` });
     const result = w.engine.submitText({ caseId: 'c1', actor: USER, text: FREE_TEXT_CLEAN });
     assert.equal(result.ok, true);
@@ -674,8 +713,9 @@ describe('U17 secret in free text: no triage call is made, one refusal is writte
 describe('U17 secret in a tool result: the request is refused and not kept, and the case is not blocked (spec 10.7 bullet 6)', () => {
   it('a tool result that holds the synthetic key is recorded as a refused request with no result', (t) => {
     const w = world(t, {
-      egress: localEgress, readOnlyTools: ['read_file'], proposeReplies: [toolRequest(), PASSING], toolResult: { hits: [SECRET] },
+      readOnlyTools: ['read_file'], proposeReplies: [toolRequest(), PASSING], toolResult: { hits: [SECRET] },
     });
+    setSettings(w, localEgress);
     const result = accept(w);
     assert.equal(w.calls.tool.length, 1, 'the tool port is called once');
     const requests = eventsOf(w.record, 'c1', 'evidence.request').map((e) => e.payload);
@@ -691,8 +731,9 @@ describe('U17 secret in a tool result: the request is refused and not kept, and 
 
   it('a tool result whose key is the synthetic key glued to a letter: the refusal path redacts the key', (t) => {
     const w = world(t, {
-      egress: localEgress, readOnlyTools: ['read_file'], proposeReplies: [toolRequest(), PASSING], toolResult: { ['x' + SECRET]: SECRET },
+      readOnlyTools: ['read_file'], proposeReplies: [toolRequest(), PASSING], toolResult: { ['x' + SECRET]: SECRET },
     });
+    setSettings(w, localEgress);
     accept(w);
     const refusals = eventsOf(w.record, 'c1', 'evidence.secret_refused');
     assert.equal(refusals.length, 1);
@@ -707,6 +748,7 @@ describe('U17 code.next arguments are copied, not normalised (spec 10.7 bullet 8
   it('a Date in a tool-call argument reaches tool.call as a Date', (t) => {
     const when = new Date(0);
     const w = codeWorld(t, [{ call: { tool: 'edit', arguments: { path: 'a.js', when } } }, { done: true, evidence: [] }]);
+    setSettings(w, localEgress);
     w.engine.submit(cmd('task.scope_recorded', 'k1', ROLE_PROPOSE));
     assert.equal(w.calls.tool.length, 1, 'the tool port is called once');
     assert.ok(w.calls.tool[0].arguments.when instanceof Date, 'the argument is still a Date');
@@ -726,7 +768,8 @@ describe('U17 a payload is copied once: the scanned copy is the written copy (sp
   it('a getter that gives a clean value on its first read and a secret on later reads: the clean copy is stored, and no event holds the fixture', (t) => {
     const reads = { n: 0 };
     const payload = getterPayload(reads, (n) => (n === 1 ? 'the page loads' : SECRET));
-    const w = world(t, { egress: localEgress });
+    const w = world(t);
+    setSettings(w, localEgress);
     w.record.append({ caseId: 'c1', actor: USER, type: 'change.created', payload: {} });
     w.engine.submit(cmd('change.accepted', 'c1', USER, payload));
     assert.equal(reads.n, 1, 'the getter is read once');
@@ -737,7 +780,8 @@ describe('U17 a payload is copied once: the scanned copy is the written copy (sp
   it('a getter that gives a secret on its first read is refused at append: the submit is blocked, and no event holds the fixture', (t) => {
     const reads = { n: 0 };
     const payload = getterPayload(reads, () => SECRET);
-    const w = world(t, { egress: localEgress });
+    const w = world(t);
+    setSettings(w, localEgress);
     w.record.append({ caseId: 'c1', actor: USER, type: 'change.created', payload: {} });
     const result = w.engine.submit(cmd('change.accepted', 'c1', USER, payload));
     assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'secret_in_payload' });
@@ -755,8 +799,9 @@ describe('U17 a payload is copied once: the scanned copy is the written copy (sp
     const toolResult = {};
     Object.defineProperty(toolResult, 'hits', { enumerable: true, get: () => { reads.n += 1; return reads.n <= 2 ? ['page.js'] : [SECRET]; } });
     const w = world(t, {
-      egress: localEgress, readOnlyTools: ['read_file'], proposeReplies: [toolRequest(), PASSING], toolResult,
+      readOnlyTools: ['read_file'], proposeReplies: [toolRequest(), PASSING], toolResult,
     });
+    setSettings(w, localEgress);
     accept(w);
     assert.equal(reads.n, 1, 'the getter is read once');
     const sent = eventsOf(w.record, 'c1', 'evidence.request').map((e) => e.payload).find((p) => p.outcome === 'sent');
@@ -771,6 +816,7 @@ describe('U17 a secret refused after a requeuing write of the same step ends the
   it('the code port runs once, no attempts_exhausted is written, one refusal is recorded, and the submit is blocked with secret_in_payload', (t) => {
     const runReply = { done: true, evidence: [{ type: 'evidence.scope', payload: { outOfScope: false, path: `a.js ${SECRET}` } }] };
     const w = codeWorld(t, [], { next: false, runReply });
+    setSettings(w, localEgress);
     const result = w.engine.submit(cmd('task.scope_recorded', 'k1', ROLE_PROPOSE));
     assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'k1', reason: 'secret_in_payload' });
     assert.equal(w.calls.run, 1, 'the code port runs once');
@@ -789,6 +835,7 @@ describe('U17 a secret refused after a requeuing write of the same step ends the
 describe('U17 a command with a secret in its payload writes nothing before the scan (spec 10.7 bullet 6)', () => {
   it('a waiting interpret question is not closed by a command with the synthetic key: no evidence.answer is written, one refusal exists, and the result is blocked', (t) => {
     const w = freeTextWorld(t);
+    setSettings(w, USER_ALLOWED);
     const asked = w.engine.submitText({ caseId: 'c1', actor: USER, text: FREE_TEXT_CLEAN });
     assert.ok(asked.question, 'an interpret question waits');
     const answersBefore = eventsOf(w.record, 'c1', 'evidence.answer').length;
