@@ -103,6 +103,19 @@
 //     refused request counts in the budget as every refused request does (requestsOf); the budget is used up, so no outcome changes.
 // (t) The ask_user graph half has no criterion rows: no criterion has a subject field in the case state (spec 10.3 bullet 15). The
 //     graph half of ask_user is therefore a pass on every miss until rows exist. Labelled (t): (l) to (s) are taken above.
+// (u) U16 scope (src/scope.js; spec 7.4, 10.7 bullets 3 and 4). A code port with only run() is not call-mediated: its tool calls are not
+//     examined, and only a port that offers next() gets the per-call check. Test runs are not examined per call: a test run is a code
+//     tool call with no path, which is refused in Implement, and the per-call loop does not run in SelfCheck (Navigator Q7). Command
+//     scope is not covered: a work item has files only. The work area is checked at the start of code work, but the OS sandbox is outside
+//     this repository and is not built. A work-area refusal is returned as blocked with no record (Navigator Q5), as a missing port is.
+//     A turn-cap block is retried through the attempt cap, so the calls are bounded by CODE_WORK_MAX_ATTEMPTS * CODE_CALL_MAX_TURNS. A
+//     tool result of a code call is passed to the port but is not recorded; only the scope decision is on the record.
+//     (u1) Only arguments.path is examined (Navigator Q6). Every other argument reaches the tool port unexamined. A tool with a second
+//          path argument, such as a move's destination, is therefore NOT checked against the scope. This is the largest limit of U16.
+//     (u2) The work area is checked at the start of every code state, not only in Implement (Navigator Q4 and Q5).
+//     (u3) A tool call that throws after its allowed evidence.scope row leaves that row with no tool result, as the run() path does.
+//     (u4) In the per-call path the port may not write evidence.scope, and a next() reply must be a call or done true. done false
+//          with no call is refused with TypeError.
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { CLOSURE_REASON, applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
@@ -112,6 +125,7 @@ import { GRAPH_TOOLS, READ_ONLY_TOOLS, requestKey, runGates } from './request-ga
 import { checkPlanFilesInGraph, checkPlanCriteriaCovered, checkPlanNoCycles, fillCoachText } from './code-criteria.js';
 import { VERDICTS, answerStringsOf, checkModelsDiffer, gaugeProblem, readGaugeVerdict } from './gauge.js';
 import { NO_ACTION_TEXT, QUESTION_TEXT, REASON_TEXT, closedEventsFor, decide, parseInterpretation } from './interpret.js';
+import { WORK_AREA, checkToolCall, scopeFiles, workAreaProblem } from './scope.js';
 
 // The limit on code work in Integrate, counted from each entry into Integrate. A placeholder; U8 keeps it.
 export const INTEGRATE_MAX_ATTEMPTS = 3;
@@ -120,6 +134,9 @@ export const SELF_CHECK_MAX_RETRIES = 2;
 // The limit on code work with done false in any state other than Integrate, counted from each entry into the state (U8).
 // A placeholder, like INTEGRATE_MAX_ATTEMPTS.
 export const CODE_WORK_MAX_ATTEMPTS = 3;
+// The most tool calls one per-call code work step may propose (U16, Navigator Q2). A placeholder. A step that reaches the limit is
+// blocked, so the loop cannot run forever.
+export const CODE_CALL_MAX_TURNS = 100;
 // The longest answer a user may give (U9). A placeholder, like the other limits. The answer is data: it is type-checked and
 // length-capped, and nothing parses it (U11 owns free-text interpretation).
 export const ANSWER_MAX_LENGTH = 2000;
@@ -672,6 +689,8 @@ export function createEngine({
   readOnlyTools = READ_ONLY_TOOLS,
   // Test seam. The real rules never return two steps of the top rank, so a tie needs this.
   legalStepsOf = legalSteps,
+  // The work area of code work (U16, spec 10.7 bullet 4). Frozen and network-off by default. Only a test passes another descriptor.
+  workArea = WORK_AREA,
 }) {
   // When the model ids are given, the gauge model must differ from the propose model (spec 10.2 bullet 11). Refused here,
   // at construction, before any call.
@@ -958,6 +977,22 @@ export function createEngine({
       workItemId: item.id,
     });
     return stopIfRefused(caseId, result);
+  }
+
+  // The file list of a task case (U16; Navigator Q1 and its challenge, session 771faa89ba2347cd9bcc5e2c44ac3484): the files of its
+  // released work item, from the parent's latest evidence.plan recorded before this case's task.created. The pin is the child's own
+  // creation index, so a later re-plan of the parent cannot change a running child's list. Fail closed: a missing event, plan or item
+  // gives an empty list, and every call is then out of scope.
+  function taskScopeFiles(snap, caseId) {
+    const created = (snap.byCase.get(caseId) ?? []).find(({ event }) => event.type === 'task.created');
+    if (created === undefined) return [];
+    const { parentCaseId, workItemId } = created.event.payload;
+    const plans = (snap.byCase.get(parentCaseId) ?? []).filter(
+      ({ event, index }) => event.type === 'evidence.plan' && index < created.index,
+    );
+    if (plans.length === 0) return [];
+    const item = plans.at(-1).event.payload.workItems.find((w) => w.id === workItemId);
+    return item === undefined ? [] : item.files;
   }
 
   // The requirement ids of this case, from the LATEST requirements slot_filled evidence. A newer event with no ids
@@ -1259,6 +1294,10 @@ export function createEngine({
   function codeWork(run, caseId, step) {
     const view = viewOf(snapshot(), caseId);
     const state = view.state.state;
+    // The work area is checked first, before any record (U16, Navigator Q4 and Q5). A refusal is a fault of the configuration, not an
+    // attempt, so it writes nothing and counts no attempt. The port is not called.
+    const areaProblem = workAreaProblem(workArea);
+    if (areaProblem !== null) return blocked(caseId, `work area refused: ${areaProblem}`);
     const cap = state === 'Integrate' ? integrateMaxAttempts : codeWorkMaxAttempts;
     const since = view.evidence.filter(({ index }) => index > view.entryIndex).map(({ event }) => event);
     const attempts = since.filter((e) => e.type === 'evidence.attempt' && e.payload.state === state).length;
@@ -1268,14 +1307,62 @@ export function createEngine({
       return blocked(caseId, state === 'Integrate' ? 'integrate attempts exhausted' : `code work attempts exhausted: ${state}`);
     }
     appendEvidence(run, caseId, 'evidence.attempt', { step: step.target ?? 'work', state });
-    const result = callPort(ports, 'code', 'run', { caseId, step });
+    // The per-call path runs only in Implement, where the scope applies (U16, Navigator Q7). Other states keep the single run() call.
+    if (state === 'Implement' && typeof ports?.code?.next === 'function') return codeWorkByCall(run, caseId, step, state);
+    const result = callPort(ports, 'code', 'run', { caseId, step, workArea });
+    return finishCodeWork(run, caseId, step, state, result);
+  }
+
+  // The per-call path (U16; spec 7.4 and 10.7 bullet 3; Navigator Q2, Q3, Q6). The engine examines each proposed call against the task
+  // case's files before the call is performed. An allowed call writes evidence.scope with outOfScope false, then runs through the tool
+  // port, and its result is passed to the next turn. A denied call writes evidence.scope with outOfScope true, performs nothing, and
+  // returns null. The case is requeued by that write, so the rules then close it through task.scope_violation (legal-steps.js 180).
+  function codeWorkByCall(run, caseId, step, state) {
+    const files = scopeFiles(taskScopeFiles(snapshot(), caseId));
+    let last;
+    for (let turn = 0; turn < CODE_CALL_MAX_TURNS; turn += 1) {
+      // The reply is copied once here. The check and the tool call then read the same copy, so a getter in the port's object cannot
+      // show one value to the check and another to the tool (review finding 1).
+      const raw = callPort(ports, 'code', 'next', { caseId, step, workArea, last });
+      if (!isPlainObject(raw)) throw new TypeError('code port next must return { call } or { done: true, evidence }');
+      let reply;
+      try {
+        reply = structuredClone(raw);
+      } catch {
+        throw new TypeError('code port next reply must be copyable data');
+      }
+      if (reply.done === true) {
+        // The engine is the only writer of evidence.scope in this path: each call is checked and recorded by the engine (review finding 2).
+        if (Array.isArray(reply.evidence) && reply.evidence.some((e) => e?.type === 'evidence.scope')) {
+          throw new TypeError('code port may not write evidence.scope in the per-call path: the engine writes it for each call');
+        }
+        return finishCodeWork(run, caseId, step, state, reply);
+      }
+      if (!isPlainObject(reply) || !isPlainObject(reply.call)) {
+        throw new TypeError('code port next must return { call } or { done: true, evidence }');
+      }
+      const { call } = reply;
+      const check = checkToolCall(call, files);
+      const tool = typeof call.tool === 'string' ? call.tool : null;
+      appendEvidence(run, caseId, 'evidence.scope', { outOfScope: !check.allowed, tool, path: check.path, reason: check.reason });
+      if (!check.allowed) return null;
+      const toolResult = callPort(ports, 'tool', 'call', { caseId, tool: call.tool, arguments: call.arguments });
+      if (toolResult === undefined) throw new TypeError('tool port must return a result');
+      last = toolResult;
+    }
+    return blocked(caseId, `code call turns exhausted: ${state}`);
+  }
+
+  // The result of a code port step: its evidence is checked against the types the state allows, written, and the step's transition
+  // follows when the step is done.
+  function finishCodeWork(run, caseId, step, state, result) {
     if (result === null || typeof result !== 'object' || typeof result.done !== 'boolean' || !Array.isArray(result.evidence)) {
       throw new TypeError('code port must return { done, evidence }');
     }
-    const allowed = CODE_EVIDENCE[view.state.state] ?? [];
+    const allowed = CODE_EVIDENCE[state] ?? [];
     for (const entry of result.evidence) {
       if (!isPlainObject(entry) || !allowed.includes(entry.type)) {
-        throw new TypeError(`code port may not write ${entry?.type} in state ${view.state.state}`);
+        throw new TypeError(`code port may not write ${entry?.type} in state ${state}`);
       }
       assertEvidence(entry.type, entry.payload);
     }

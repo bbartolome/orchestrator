@@ -8,3 +8,4 @@ export { infer, createOntologyPort, candidates } from './inference.js';
 export { ONTOLOGY, ONTOLOGY_VERSION, validateOntology } from './ontology.js';
 export { POLICY_RULES, POLICY_RANK, POLICY_VERSION, evaluatePolicyRules, forbiddenMembers, orderPolicyResults, scopeMembers, validatePolicyRules } from './policy-rules.js';
 export { workItemReady, criteriaHaveEvidence, noBlockerOpen, objectivesHaveTests, noChildOpen, mandatoryTasksDone } from './closed-checks.js';
+export { WORK_AREA, checkToolCall, normalizePath, scopeFiles, workAreaProblem } from './scope.js';
