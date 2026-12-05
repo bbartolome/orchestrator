@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createEngine } from '../src/engine.js';
+import { ANSWER_MAX_LENGTH, createEngine } from '../src/engine.js';
 import { openEventRecord } from '../src/event-record.js';
 import { answerStringsOf } from '../src/gauge.js';
 
 // U10: the approval commands (spec 7.2, 10.4). Approve is a change transition written by the user; Amend and Reject answer the
-// approval request of Define and Plan. Fake ports only: the record is real, and no test makes a model, network or clock call.
+// approval request of Define, Plan and Verify (U10a). Fake ports only: the record is real, and no test makes a model, network or clock call.
 // The helpers below are copies of the ones in test/engine-loop.test.js, so this file does not depend on that file.
 const USER = { kind: 'user' };
 const SYSTEM = { kind: 'system' };
@@ -323,7 +323,7 @@ describe('U10 reject (spec 10.4 bullet 4, line 860)', () => {
   });
 });
 
-describe('U10 amend and reject need a waiting proposal in a defined state (spec 10.4 bullet 4, line 860; engine.js limit (i))', () => {
+describe('U10 amend and reject need a waiting proposal in Define (spec 10.4 bullet 4, line 860)', () => {
   it('in Define with no slot filled, amend and reject are refused with "no proposal is waiting for approval" and write nothing (spec 10.4 bullet 4, line 860)', (t) => {
     const { record, engine } = setup(t);
     seedDefine(record, 'c1');
@@ -336,26 +336,184 @@ describe('U10 amend and reject need a waiting proposal in a defined state (spec 
     assert.equal(countOf(record, 'c1', 'evidence.amendment'), 0);
     assert.equal(countOf(record, 'c1', 'evidence.rejection'), 0);
   });
+});
 
-  it('in Verify, amend and reject are refused with "is not defined in state Verify" and write nothing (spec 10.4 bullet 4, line 860; engine.js limit (i))', (t) => {
+describe('U10a approval in Verify: amend, reject and approve (spec 10.4 bullets 3 to 5, lines 858 to 861)', () => {
+  // A change case in Verify with the outcome approval waiting: the plan is approved, the tasks are resolved, and the acceptance passes.
+  // Seeded directly, so nothing advances until a submit.
+  function seedVerify(record, caseId) {
+    seedPlanned(record, caseId);
+    seed(record, caseId, USER, 'change.plan_approved');
+    seed(record, caseId, SYSTEM, 'change.tasks_resolved');
+    seed(record, caseId, SYSTEM, 'evidence.acceptance', { passed: true });
+  }
+
+  it('Verify offers Approve, Amend and Reject (spec 10.4 bullet 4, line 860)', (t) => {
     const { record, engine } = setup(t);
-    // Verify is reached by seeding: the plan is approved, then the tasks are resolved (no open child, so the guard holds).
-    seedPlanned(record, 'c1');
-    seed(record, 'c1', USER, 'change.plan_approved');
-    seed(record, 'c1', SYSTEM, 'change.tasks_resolved');
+    seedVerify(record, 'c1');
+    const step = engine.steps('c1').find((s) => s.action === 'ask_approval');
+    assert.ok(step);
+    assert.equal(step.target, 'change.outcome_accepted');
+    assert.deepEqual(step.options, ['Approve', 'Amend', 'Reject']);
     assert.equal(engine.state('c1').state, 'Verify');
-    assert.deepEqual(engine.submit(cmd('amend', 'c1', USER, { text: 'Add partial refunds' })), {
-      ok: false, reason: 'amend is not defined in state Verify',
+  });
+
+  it('a user amend at Verify records the text as {text} only, keeps Verify, and the outcome approval waits again (spec 10.4 bullet 4, line 860)', (t) => {
+    const { record, engine } = setup(t);
+    seedVerify(record, 'c1');
+    const before = changeTypesOf(record, 'c1');
+    const result = engine.submit(cmd('amend', 'c1', USER, { text: 'Add partial refunds' }));
+    assert.equal(result.ok, true);
+    const [written] = record.byCase('c1').filter((e) => e.type === 'evidence.amendment');
+    assert.deepEqual(written.payload, { text: 'Add partial refunds' });
+    assert.deepEqual(written.actor, USER);
+    assert.equal(engine.state('c1').state, 'Verify');
+    assert.deepEqual(changeTypesOf(record, 'c1'), before);
+    assert.equal(result.outcome.status, 'waiting');
+    assert.equal(result.outcome.step.action, 'ask_approval');
+    assert.equal(engine.facts('c1').acceptanceEvidence, true);
+  });
+
+  it('a user amend at Verify with empty or oversize text is refused and writes nothing (spec 10.4 bullet 4, line 860)', (t) => {
+    const { record, engine } = setup(t);
+    seedVerify(record, 'c1');
+    assert.deepEqual(engine.submit(cmd('amend', 'c1', USER, { text: '   ' })), {
+      ok: false,
+      reason: 'amendment must be a non-empty string',
     });
-    assert.deepEqual(engine.submit(cmd('reject', 'c1', USER, {})), {
-      ok: false, reason: 'reject is not defined in state Verify',
+    assert.deepEqual(engine.submit(cmd('amend', 'c1', USER, { text: 'x'.repeat(ANSWER_MAX_LENGTH + 1) })), {
+      ok: false,
+      reason: `amendment must be at most ${ANSWER_MAX_LENGTH} characters`,
+    });
+    assert.equal(countOf(record, 'c1', 'evidence.amendment'), 0);
+  });
+
+  it('a user reject at Verify with an empty payload records the rejection, keeps Verify, and the outcome approval waits again (spec 10.4 bullet 4, line 860)', (t) => {
+    const { record, engine } = setup(t);
+    seedVerify(record, 'c1');
+    const before = changeTypesOf(record, 'c1');
+    const result = engine.submit(cmd('reject', 'c1', USER, {}));
+    assert.equal(result.ok, true);
+    const [written] = record.byCase('c1').filter((e) => e.type === 'evidence.rejection');
+    assert.deepEqual(written.payload, {});
+    assert.deepEqual(written.actor, USER);
+    assert.equal(engine.state('c1').state, 'Verify');
+    assert.deepEqual(changeTypesOf(record, 'c1'), before);
+    assert.equal(result.outcome.status, 'waiting');
+    assert.equal(result.outcome.step.action, 'ask_approval');
+    assert.deepEqual(engine.submit(cmd('reject', 'c1', USER, { reason: 'no' })), {
+      ok: false,
+      reason: 'the reject payload is empty',
+    });
+    assert.equal(countOf(record, 'c1', 'evidence.rejection'), 1, 'the refused reject writes nothing');
+  });
+
+  it('a system or role actor is refused for Amend and for Reject at Verify (spec 10.4 bullet 3, line 858; spec 10.4 bullet 4)', (t) => {
+    const { record, engine } = setup(t);
+    seedVerify(record, 'c1');
+    assert.deepEqual(engine.submit(cmd('amend', 'c1', SYSTEM, { text: 'x' })), {
+      ok: false,
+      reason: 'an amendment comes only from the user',
+    });
+    assert.deepEqual(engine.submit(cmd('amend', 'c1', PROPOSE, { text: 'x' })), {
+      ok: false,
+      reason: 'an amendment comes only from the user',
+    });
+    assert.deepEqual(engine.submit(cmd('reject', 'c1', SYSTEM, {})), {
+      ok: false,
+      reason: 'a rejection comes only from the user',
+    });
+    assert.deepEqual(engine.submit(cmd('reject', 'c1', PROPOSE, {})), {
+      ok: false,
+      reason: 'a rejection comes only from the user',
     });
     assert.equal(countOf(record, 'c1', 'evidence.amendment'), 0);
     assert.equal(countOf(record, 'c1', 'evidence.rejection'), 0);
   });
+
+  it('amend and reject at Verify need a waiting outcome approval: with a child case open, both are refused with no proposal waiting (spec 10.4 bullet 5, line 861)', (t) => {
+    const { record, engine } = setup(t);
+    seedVerify(record, 'c1');
+    seed(record, 'c1-t1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
+    assert.equal(engine.steps('c1').some((s) => s.action === 'ask_approval'), false);
+    assert.deepEqual(engine.submit(cmd('amend', 'c1', USER, { text: 'Add partial refunds' })), {
+      ok: false,
+      reason: 'no proposal is waiting for approval',
+    });
+    assert.deepEqual(engine.submit(cmd('reject', 'c1', USER, {})), {
+      ok: false,
+      reason: 'no proposal is waiting for approval',
+    });
+    assert.equal(countOf(record, 'c1', 'evidence.amendment'), 0);
+    assert.equal(countOf(record, 'c1', 'evidence.rejection'), 0);
+  });
+
+  it('amend and reject at Verify are refused with no proposal waiting when a blocker is open (spec 10.4 bullet 4, line 860)', (t) => {
+    const { record, engine } = setup(t);
+    seedVerify(record, 'c1');
+    seed(record, 'c1', SYSTEM, 'evidence.blocker', { findingId: 'f1' });
+    assert.equal(engine.steps('c1').some((s) => s.action === 'ask_approval'), false);
+    assert.deepEqual(engine.submit(cmd('amend', 'c1', USER, { text: 'Add partial refunds' })), {
+      ok: false,
+      reason: 'no proposal is waiting for approval',
+    });
+    assert.deepEqual(engine.submit(cmd('reject', 'c1', USER, {})), {
+      ok: false,
+      reason: 'no proposal is waiting for approval',
+    });
+    assert.equal(countOf(record, 'c1', 'evidence.amendment'), 0);
+    assert.equal(countOf(record, 'c1', 'evidence.rejection'), 0);
+  });
+
+  it('approve at Verify closes the case only when acceptanceEvidence is true, no blocker is open and no child is open (spec 10.4 bullet 3; spec 11)', (t) => {
+    const guardFailed = { ok: false, reason: 'guard failed for change.outcome_accepted' };
+
+    // No acceptance evidence: the tasks are resolved, but the evidence check has written no evidence.acceptance.
+    const noEvidence = setup(t);
+    seedPlanned(noEvidence.record, 'c1');
+    seed(noEvidence.record, 'c1', USER, 'change.plan_approved');
+    seed(noEvidence.record, 'c1', SYSTEM, 'change.tasks_resolved');
+    assert.deepEqual(noEvidence.engine.submit(cmd('change.outcome_accepted', 'c1')), guardFailed);
+
+    // A blocker is open.
+    const blocked = setup(t);
+    seedVerify(blocked.record, 'c1');
+    seed(blocked.record, 'c1', SYSTEM, 'evidence.blocker', { findingId: 'f1' });
+    assert.deepEqual(blocked.engine.submit(cmd('change.outcome_accepted', 'c1')), guardFailed);
+
+    // A child is open.
+    const withChild = setup(t);
+    seedVerify(withChild.record, 'c1');
+    seed(withChild.record, 'c1-t1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
+    assert.deepEqual(withChild.engine.submit(cmd('change.outcome_accepted', 'c1')), guardFailed);
+
+    // All clear: the case closes as Resolved.
+    const clear = setup(t);
+    seedVerify(clear.record, 'c1');
+    const result = clear.engine.submit(cmd('change.outcome_accepted', 'c1'));
+    assert.equal(result.ok, true);
+    assert.equal(clear.engine.state('c1').state, 'Closed');
+    assert.equal(clear.engine.state('c1').closure.reason, 'Resolved');
+    assert.equal(result.outcome.status, 'closed');
+  });
+
+  it('Define and Plan keep the approval options Approve, Amend and Reject (spec 10.4 bullet 4, line 860)', (t) => {
+    const define = setup(t);
+    seedDefine(define.record, 'c1');
+    seedRequirements(define.record, 'c1');
+    const defineStep = define.engine.steps('c1').find((s) => s.action === 'ask_approval');
+    assert.deepEqual(defineStep.options, ['Approve', 'Amend', 'Reject']);
+    assert.equal(defineStep.target, 'change.requirements_approved');
+
+    const plan = setup(t);
+    seedPlanned(plan.record, 'c2');
+    const planStep = plan.engine.steps('c2').find((s) => s.action === 'ask_approval');
+    assert.deepEqual(planStep.options, ['Approve', 'Amend', 'Reject']);
+    assert.equal(planStep.target, 'change.plan_approved');
+  });
 });
 
-describe('U10 amend in Plan (spec 10.4 bullet 2, line 858; engine.js limit (i))', () => {
+describe('U10 amend in Plan (spec 10.4 bullet 2, line 858)', () => {
   it('amend in Plan writes evidence.amendment for the plan; with the refill blocked (no gauge port), the plan approval is refused by the guard (spec 10.4 bullet 2, line 858)', (t) => {
     const { record, engine } = setup(t);
     seedPlanned(record, 'c1');

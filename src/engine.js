@@ -20,7 +20,8 @@
 //     blocks with no call. A port that itself throws still throws.
 // (d) RESOLVED in U10. change.plan_approved and change.requirements_approved are guarded by slotFilled === true
 //     (case-state.js). After a re-entry into Plan, the old plan's work items are no longer released again, because
-//     the plan must be filled again first. An amendment or a rejection clears slotFilled too (engine.js factsOf).
+//     the plan must be filled again first. An amendment or a rejection of Define or Plan clears slotFilled too (engine.js factsOf).
+//     At Verify they clear nothing (limit (i)).
 // (h) The one-question rule (spec 10.4 bullet 5) holds because a parent with an open child is blocked
 //     (legal-steps.js executeSteps returns no step while openChildren > 0). The Verify approval also needs openChildren 0
 //     (the change.outcome_accepted guard); the Define and Plan approvals rely on the state machine alone. enqueue reaches
@@ -36,13 +37,16 @@
 //     could not be read. No migration exists. Such records should not exist in this repo; check an existing event store
 //     before upgrading.
 //     A test drives a parent and a child (test/approval.test.js).
-// (i) Amend and Reject (U10) are defined for the Define and Plan approval requests only. At Verify the outcome
-//     approval shows the options Approve, Amend and Reject (spec 10.4 bullet 4), but Amend and Reject are refused
-//     there, with a reason. Owner item (Navigator Q6, option D): define their meaning at Verify, or relax spec 10.4 bullet 4
-//     there. The option list of the Verify request (legal-steps.js verifySteps) is unchanged and still shows all three.
-//     Spec 10.4 bullet 4 is therefore not met at Verify until the owner decides.
-// (j) A rejection (U10) leaves the state unchanged and carries no text. The next propose call may return the same
-//     proposal, because the rejection gives the propose role no new input. Navigator decision, option C.
+// (i) Amend and Reject at Verify (U10a; spec 10.4 bullet 4). The outcome approval request of Verify offers Approve, Amend and Reject.
+//     While the outcome approval is waiting, Amend and Reject are accepted (submitOutcomeApproval). Each writes a slot-free record and the
+//     case stays in Verify: evidence.amendment { text } (the text is bounded like an amendment) or evidence.rejection {} (no text).
+//     Nothing is filled or cleared, because Verify has no approval slot (slotFilled is computed only for Define and Plan, engine.js factsOf).
+//     Approve closes the case through change.outcome_accepted (user only, with its guards; spec 10.4 bullet 3). Spec 10.4 bullet 4 holds at Verify.
+//     Not decided, so not built: what happens after the Verify record (a new proposal, a transition, or where the text goes). The Verify
+//     amendment text is stored and read by no code. Free text stays closed at Verify (submitText refuses it, NO_ACTION_TEXT).
+// (j) A rejection (U10) in Define or Plan leaves the state unchanged and carries no text. The next propose call may return the same
+//     proposal, because the rejection gives the propose role no new input. Navigator decision, option C. At Verify a rejection
+//     calls no propose role: the outcome approval waits again (limit (i)).
 // (e) A slot with gauge criteria is blocked when ports.gauge or ports.models is absent (U7; no write, no coach, no
 //     attempt). The attempts of a slot are evidence.slot_attempt events, read from the record since the entry into the
 //     state (U8). A Not sure verdict counts as a failed verdict. The U9 request paths (Ask user and Tool request) run their gates,
@@ -141,8 +145,9 @@ const MERGE_FACTS = ['merged', 'mandatoryChecksPass', 'objectivesTested', 'inSco
 const TRANSITION_RE = /^(change|task)\./;
 // The one command type that is not a transition: the user's answer to a waiting question (U9).
 const ANSWER = 'answer';
-// The two approval commands that are not transitions (U10; spec 10.4 bullet 4). Only the user may send them, in Define and Plan.
-// They write evidence.amendment and evidence.rejection, which clear slotFilled (factsOf). The slot is derived from the state.
+// The two approval commands that are not transitions (U10; spec 10.4 bullet 4). Only the user may send them, in Define, Plan and Verify.
+// In Define and Plan they write evidence.amendment and evidence.rejection with the slot, which clear slotFilled (factsOf). In Verify
+// they write the slot-free forms (limit (i)).
 const AMEND = 'amend';
 const REJECT = 'reject';
 const APPROVAL_SLOTS = Object.freeze({ Define: 'requirements', Plan: 'plan' });
@@ -326,6 +331,10 @@ function answerCommandProblem(command) {
 const approvalSlotProblem = (p) => (Object.values(APPROVAL_SLOTS).includes(p.slot) ? null : 'slot must be requirements or plan');
 const amendmentProblem = (p) => approvalSlotProblem(p) ?? boundedTextProblem(p.text, 'amendment');
 const rejectionProblem = approvalSlotProblem;
+// U10a (spec 10.4 bullet 4): at Verify there is no approval slot. The amendment payload is exactly text, bounded like any amendment.
+// The rejection payload is empty. Define and Plan keep the slot forms above.
+const outcomeAmendmentProblem = (p) => (Object.keys(p).join(',') === 'text' ? boundedTextProblem(p.text, 'amendment') : 'payload is exactly text at Verify');
+const outcomeRejectionProblem = (p) => (Object.keys(p).length === 0 ? null : 'payload is empty at Verify');
 
 // U14 (spec 10.6 bullet 2): the payload of evidence.rules_versions is exactly the keys ontology and policy, each a non-empty string.
 const RULES_VERSION_KEYS = 'ontology,policy';
@@ -355,8 +364,8 @@ const EVIDENCE_RULES = {
   'evidence.request': requestProblem,
   'evidence.answer': answerProblem,
   // U10: the user's amendment of the slot's proposal (text is data, capped, never parsed) and the user's rejection of it.
-  'evidence.amendment': amendmentProblem,
-  'evidence.rejection': rejectionProblem,
+  'evidence.amendment': (p) => (Object.hasOwn(p, 'slot') ? amendmentProblem(p) : outcomeAmendmentProblem(p)),
+  'evidence.rejection': (p) => (Object.hasOwn(p, 'slot') ? rejectionProblem(p) : outcomeRejectionProblem(p)),
   'evidence.blocker': idField('findingId'),
   'evidence.blocker_cleared': idField('findingId'),
   'evidence.model_call': (p) => (nonEmpty(p.role) && nonEmpty(p.model) ? null : 'role and model must be non-empty strings'),
@@ -1357,14 +1366,32 @@ export function createEngine({
     return { ok: true, events: run.appended, outcome };
   }
 
+  // The Amend and Reject commands at Verify (U10a; spec 10.4 bullet 4, limit (i) in the header). Verify has no approval slot, so nothing
+  // is filled or cleared: the record has no slot and the case stays in Verify. Only a waiting outcome approval may be amended or rejected.
+  // Approve is not here: it stays change.outcome_accepted, from the user only (spec 10.4 bullet 3).
+  function submitOutcomeApproval(command, supersede, view) {
+    const { caseId, actor, type, payload } = command;
+    const waiting = legalStepsOf(view.state, view.lastEvent, view.facts).some((s) => s.action === 'ask_approval');
+    if (!waiting) return { ok: false, reason: 'no proposal is waiting for approval' };
+    const [written, writtenPayload] = type === AMEND ? ['evidence.amendment', { text: payload.text }] : ['evidence.rejection', {}];
+    assertEvidence(written, writtenPayload);
+    const run = newRun();
+    if (supersede) supersedeInterpret(run, caseId, view, type);
+    appendEvent(run, caseId, actor, written, writtenPayload);
+    const halted = advance(run);
+    const outcome = halted === null ? run.outcomes.get(caseId) : { status: 'stopped', reason: halted };
+    return { ok: true, events: run.appended, outcome };
+  }
+
   // The Amend and Reject commands (U10; spec 7.2, 10.4 bullet 4). Each answers the approval request of Define or Plan. Its record
   // clears slotFilled (factsOf), so the case is queued, the propose role fills the slot again, and the approval of the new proposal
-  // is asked after that fill. Only a proposal that is waiting may be amended or rejected. A closed case takes neither, and Verify
-  // has no amendment or rejection yet (limit (i) in the header).
+  // is asked after that fill. Only a proposal that is waiting may be amended or rejected. A closed case takes neither. Verify is
+  // handled by submitOutcomeApproval (U10a, limit (i)).
   function submitApproval(command, supersede) {
     const { caseId, actor, type, payload } = command;
     const view = viewOf(snapshot(), caseId);
     if (view.state.state === 'Closed') return { ok: false, reason: 'case is closed and must not open again' };
+    if (view.state.state === 'Verify') return submitOutcomeApproval(command, supersede, view);
     const slot = APPROVAL_SLOTS[view.state.state];
     if (slot === undefined) return { ok: false, reason: `${type} is not defined in state ${view.state.state}` };
     if (view.facts.slotFilled !== true) return { ok: false, reason: 'no proposal is waiting for approval' };
