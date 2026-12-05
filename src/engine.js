@@ -64,6 +64,34 @@
 //     carried into the coach, not yet capped or fixed (open item; U9 review).
 //     Gate 5 uses judgeGauge with the fixed necessity criterion; a stored answer enters a propose call as data (spec 10.7).
 //     The Answer command's closed-case refusal is tested in test/approval.test.js (U10, parent ruling R4).
+// Free text (U11; spec 6, 7.2) goes through submitText, never submit. The triage port maps the text to a closed list of events
+// (src/interpret.js). A mapping at or above THRESHOLD is applied through submit with the user actor. Parent decisions are recorded
+// in the PR and the handoff, not here. Each limit below is a placeholder or an owner question.
+// (l) A malformed or unreadable triage reply, or one from another model, records the call (result ok false) and then asks one
+//     question with the reason. This differs from limit (c) on purpose: a user's free text must not crash submit. A port that throws
+//     still throws, as in limit (c). Parent decision (U11). For such a reply the output is a bounded raw copy, { raw, truncated }: raw is
+//     the reply as JSON, cut at RAW_REPLY_LIMIT characters, and truncated says it was cut (spec 10.2 bullet 12; parent ruling 1). A valid
+//     reply keeps only its filtered candidates and the count of dropped types. The model field is the model that answered, capped at
+//     MODEL_NAME_LIMIT characters, so a foreign reply names its own model.
+// (m) The closed list is empty in Verify, Execute, Closed, and in Define or Plan with no filled slot. Then there is no model call
+//     and no question, and the refusal carries NO_ACTION_TEXT, because no event can come from text there. Parent decision.
+// (n) An interpret question is counted against the user_questions budget of its slot in Define and Plan. In a state with no slot
+//     (Intake here) it is capped by INTERPRET_QUESTION_LIMIT, a placeholder for the owner. Only one interpret question waits per case (r).
+// (o) Free text is refused while a U9 ask_user question waits, and the refusal names its requestId and the Answer command. The typed
+//     Answer command refuses an interpret question. Free text is accepted while an interpret question waits; its reply answers it.
+//     Only a question of the current state entry counts (waitingRequestOf). A structured command closes a waiting question first (r),
+//     so an earlier question does not normally survive a state change.
+// (p) The text of a model call is stored inline, as for the gauge (owner item e). The tie path (chooseByTriage) keeps its
+//     weaker model check (non-empty model only). It is a follow-up, not changed here.
+// (q) When an interpret question waits and the reply maps to an amendment, the amendment text is that reply, not the text the
+//     question asked about. The user's change content can be lost (review finding 2). The test pins this. Owner or parent decision.
+// (r) A structured command that reaches submit (Answer, Amend, Reject, or any transition such as an approval, a withdrawal or an
+//     acceptance) applied while an interpret question waits closes that question first, with a system-written evidence.answer whose
+//     answer is 'superseded by <type>'. The question is then not open, so the case never has two interpret questions waiting.
+//     Owner item (8) may choose a different closing text. The mapped free-text path closes its own question with the user's text.
+// (s) A budget refusal of an interpret question writes an evidence.request with outcome refused, empty gates and the budget reason
+//     in refusal, with its request id, so each request is on the record (spec 10.3; parent ruling 2). The question is not asked. The
+//     refused request counts in the budget as every refused request does (requestsOf); the budget is used up, so no outcome changes.
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
@@ -72,6 +100,7 @@ import { NECESSITY_CRITERION, NOT_SURE_COACH, REQUEST_REFUSED_COACH, getSlotDefi
 import { READ_ONLY_TOOLS, requestKey, runGates } from './request-gates.js';
 import { checkPlanFilesInGraph, checkPlanCriteriaCovered, checkPlanNoCycles, fillCoachText } from './code-criteria.js';
 import { VERDICTS, answerStringsOf, checkModelsDiffer, gaugeProblem, readGaugeVerdict } from './gauge.js';
+import { NO_ACTION_TEXT, QUESTION_TEXT, REASON_TEXT, closedEventsFor, decide, parseInterpretation } from './interpret.js';
 
 // The limit on code work in Integrate, counted from each entry into Integrate. A placeholder; U8 keeps it.
 export const INTEGRATE_MAX_ATTEMPTS = 3;
@@ -83,9 +112,18 @@ export const CODE_WORK_MAX_ATTEMPTS = 3;
 // The longest answer a user may give (U9). A placeholder, like the other limits. The answer is data: it is type-checked and
 // length-capped, and nothing parses it (U11 owns free-text interpretation).
 export const ANSWER_MAX_LENGTH = 2000;
+// The limit on interpret questions in a state with no slot (Intake, Verify, Execute), counted from the interpret requests of that
+// state (U11). A placeholder for the owner. In a state with a slot, an interpret question counts against that slot's user_questions.
+export const INTERPRET_QUESTION_LIMIT = 2;
+// The longest raw copy kept of a malformed or foreign triage reply (spec 10.2 bullet 12; parent ruling). A longer copy is cut and
+// marked truncated. The longest model name kept from a triage reply is MODEL_NAME_LIMIT characters.
+export const RAW_REPLY_LIMIT = 2000;
+export const MODEL_NAME_LIMIT = 200;
 
 const STEP_BUDGET = 200;
 const SYSTEM = Object.freeze({ kind: 'system' });
+// The user's own free text is written as the user actor (U11). A reply that the triage role mapped is applied with this actor.
+const USER = Object.freeze({ kind: 'user' });
 const ROLE_PROPOSE = Object.freeze({ kind: 'role', role: 'propose' });
 const MERGE_FACTS = ['merged', 'mandatoryChecksPass', 'objectivesTested', 'inScope', 'policyTasksDone', 'handoffSent'];
 const TRANSITION_RE = /^(change|task)\./;
@@ -172,9 +210,26 @@ function gatesProblem(gates) {
   return null;
 }
 
+// An interpret request (U11; spec 6, 7.2, 10.3) is the question that the triage role asks when a free-text reply is unclear. It has no
+// reason, tool, args, known or tool_result, because no propose call made it. A waiting one is answered by an evidence.answer record.
+// A refused one (the question budget is used up) has empty gates and the budget reason in refusal (parent ruling 2).
+function interpretRequestProblem(p) {
+  if (p.outcome !== 'waiting' && p.outcome !== 'refused') return 'an interpret request is waiting or refused';
+  if (!nonEmpty(p.key)) return 'key must be a non-empty string';
+  if (!nonEmpty(p.question)) return 'an interpret request needs a question';
+  if (present(p, 'reason') || present(p, 'tool') || present(p, 'args') || present(p, 'known') || present(p, 'tool_result')) {
+    return 'an interpret request has no reason, tool, args, known or tool_result';
+  }
+  if (p.outcome === 'waiting') return present(p, 'gates') || present(p, 'refusal') ? 'a waiting interpret request has no gates and no refusal' : null;
+  if (!Array.isArray(p.gates) || p.gates.length !== 0) return 'a refused interpret request has empty gates';
+  if (!nonEmpty(p.refusal)) return 'a refused interpret request needs a refusal reason';
+  return null;
+}
+
 function requestProblem(p) {
   if (!nonEmpty(p.requestId)) return 'requestId must be a non-empty string';
   if (!nonEmpty(p.slot)) return 'slot must be a non-empty string';
+  if (p.kind === 'interpret') return interpretRequestProblem(p);
   if (!REQUEST_KINDS.includes(p.kind)) return "kind must be 'ask_user' or 'tool_request'";
   if (!isPlainObject(p.reason) || !nonEmpty(p.reason.criterion_id) || !nonEmpty(p.reason.unknown)) {
     return 'reason must hold a non-empty criterion_id and unknown';
@@ -315,6 +370,29 @@ function modelCallPayload({ model, input, output, result }) {
   return { role: 'triage', model, input, output, result };
 }
 
+// The model a triage reply names, cut to MODEL_NAME_LIMIT characters (review round 5). A string or a number is a name. Any other value,
+// or no value, falls back to the expected model, since the record must name one. The raw copy keeps the value as it was sent.
+function modelNameOf(reply, fallback) {
+  const named = reply?.model;
+  if (typeof named === 'string' && nonEmpty(named)) return named.slice(0, MODEL_NAME_LIMIT);
+  if (typeof named === 'number' || typeof named === 'boolean') return String(named).slice(0, MODEL_NAME_LIMIT);
+  return fallback;
+}
+
+// A malformed or foreign triage reply is kept as a bounded raw copy: its JSON text cut at RAW_REPLY_LIMIT characters, with truncated
+// set when it was cut (spec 10.2 bullet 12; parent ruling 1). A reply that cannot be serialised is kept as a fixed marker. The model's
+// output is stored inline (owner item e).
+function boundedRawOf(reply) {
+  let text;
+  try {
+    text = JSON.stringify(reply) ?? 'undefined';
+  } catch {
+    text = '[the reply could not be serialised]';
+  }
+  const truncated = text.length > RAW_REPLY_LIMIT;
+  return { raw: truncated ? text.slice(0, RAW_REPLY_LIMIT) : text, truncated };
+}
+
 const shape = (step) => ({ action: step.action, target: step.target ?? null, slot: step.slot ?? null });
 const blocked = (caseId, reason) => ({ status: 'blocked', caseId, reason });
 const NONE = (kind) => ({ kind, caseId: null, state: 'None', parent: null, link: null, closure: null });
@@ -352,7 +430,7 @@ function approvalCommandProblem(command) {
 // Returns why a command is refused before any rule is read, or null when it is structured.
 function commandProblem(command) {
   if (!isPlainObject(command)) return 'command must be an object';
-  if (Object.hasOwn(command, 'text')) return 'free text is handled by U11';
+  if (Object.hasOwn(command, 'text')) return 'free text goes through submitText (U11), never through submit';
   if (!nonEmpty(command.type)) return 'command type must be a non-empty string';
   if (command.type === ANSWER) return answerCommandProblem(command);
   if (command.type === AMEND || command.type === REJECT) return approvalCommandProblem(command);
@@ -361,6 +439,18 @@ function commandProblem(command) {
   if (!nonEmpty(command.caseId)) return 'caseId must be a non-empty string';
   if (!isPlainObject(command.payload)) return 'payload must be a plain object';
   return commandActorProblem(command.actor);
+}
+
+// The free-text command (U11): exactly caseId, actor and text. Only the user may send free text (spec 7.2), and its text is capped
+// like an answer (ANSWER_MAX_LENGTH). Checked before any port call.
+function textCommandProblem(command) {
+  if (!isPlainObject(command)) return 'command must be an object';
+  if (Object.keys(command).sort().join(',') !== 'actor,caseId,text') return 'the free text command is exactly caseId, actor and text';
+  const actorWhy = commandActorProblem(command.actor);
+  if (actorWhy !== null) return actorWhy;
+  if (command.actor.kind !== 'user') return 'free text is accepted from the user actor only';
+  if (!nonEmpty(command.caseId)) return 'caseId must be a non-empty string';
+  return boundedTextProblem(command.text, 'text');
 }
 
 // The code criteria of a slot, lowest priority number first. A new array, so the frozen definitions are not sorted.
@@ -432,11 +522,26 @@ function answerContextOf(view, slot) {
       if (event.type === 'evidence.amendment') {
         return event.payload.slot === slot ? [{ kind: 'amendment', text: event.payload.text }] : [];
       }
+      // An interpret answer (U11) is a clarification of the user's intent, not an answer to a slot criterion, so it never
+      // reaches the propose role. Its request has no reason, so the kind is checked before the reason is read.
       const request = requests.get(event.payload.requestId);
-      return request !== undefined && request.slot === slot
+      return request !== undefined && request.slot === slot && request.kind !== 'interpret'
         ? [{ kind: 'answer', criterion_id: request.reason.criterion_id, unknown: request.reason.unknown, answer: event.payload.answer }]
         : [];
     });
+}
+
+// The open request of one kind in this state entry: a waiting request with no answer yet (U11). A question asked in an earlier state
+// does not count, so it never blocks or answers a question of this state (review finding 1). Read from the record only.
+function waitingRequestOf(view, kind) {
+  const answered = new Set(view.evidence
+    .filter(({ event }) => event.type === 'evidence.answer')
+    .map(({ event }) => event.payload.requestId));
+  const open = view.evidence
+    .filter(({ event, index }) => index > view.entryIndex && event.type === 'evidence.request' && event.payload.kind === kind &&
+      event.payload.outcome === 'waiting' && !answered.has(event.payload.requestId))
+    .map(({ event }) => event.payload);
+  return open.length === 0 ? null : open.at(-1);
 }
 
 // Whether the slot holds a proposal the user may approve (U10; spec 10.4). A fill counts only when it is newer than the last
@@ -910,7 +1015,9 @@ export function createEngine({
     // A question that still waits for the user is not asked again: its request id comes back, with no record and no spend (U9).
     const open = openRequestOf(view, slot, requestKey(envelope));
     if (open !== null) return { status: 'waiting', requestId: open };
-    const used = requestsOf(view, slot, envelope.kind).length;
+    // An interpret question counts against the user_questions budget of this slot (U11; parent ruling c).
+    const used = requestsOf(view, slot, envelope.kind).length +
+      (envelope.kind === 'ask_user' ? requestsOf(view, slot, 'interpret').length : 0);
     const limit = slotDef.budget[envelope.kind === 'ask_user' ? 'user_questions' : 'tool_requests'];
     const ran = runGates({ request: envelope, slotDef, view, used, allowlist: readOnlyTools });
     const gates = [...ran.gates];
@@ -1137,22 +1244,36 @@ export function createEngine({
     return null;
   }
 
+  // A structured command closes a waiting interpret question before its own event (U11; limit (r)). The closing record is a
+  // system-written evidence.answer that names the command. So a case never has two interpret questions waiting, and a question
+  // is never left open after the command has moved the case on. Written into the command's run, before the command's event.
+  function supersedeInterpret(run, caseId, view, type) {
+    const waiting = waitingRequestOf(view, 'interpret');
+    if (waiting === null) return;
+    const closing = { requestId: waiting.requestId, key: waiting.key, answer: `superseded by ${type}` };
+    assertEvidence('evidence.answer', closing);
+    appendEvent(run, caseId, SYSTEM, 'evidence.answer', closing, false);
+  }
+
   // The Answer command (U9; spec 9.5). It answers one waiting question of this case, named by requestId. The answer is written as
   // evidence.answer with the key of that request and the answering actor, and the case is queued, so the slot is filled again with
   // the answer in its context (answerContextOf). A question answers once. A closed case takes no answer.
-  function submitAnswer(command) {
+  function submitAnswer(command, supersede) {
     const { caseId, actor, payload } = command;
     const view = viewOf(snapshot(), caseId);
     if (view.state.state === 'Closed') return { ok: false, reason: 'case is closed and must not open again' };
     const asked = view.evidence.find(({ event }) => event.type === 'evidence.request' && event.payload.requestId === payload.requestId);
     if (asked === undefined) return { ok: false, reason: 'no question of this case has this requestId' };
     if (asked.event.payload.outcome !== 'waiting') return { ok: false, reason: 'only a waiting question takes an answer' };
+    // An interpret question (U11) is answered in free text, so the typed Answer command refuses it.
+    if (asked.event.payload.kind === 'interpret') return { ok: false, reason: 'an interpret question is answered in free text' };
     if (view.evidence.some(({ event }) => event.type === 'evidence.answer' && event.payload.requestId === payload.requestId)) {
       return { ok: false, reason: 'this question is already answered' };
     }
     const answerPayload = { requestId: payload.requestId, key: asked.event.payload.key, answer: payload.answer };
     assertEvidence('evidence.answer', answerPayload);
     const run = newRun();
+    if (supersede) supersedeInterpret(run, caseId, view, command.type);
     appendEvent(run, caseId, actor, 'evidence.answer', answerPayload);
     const halted = advance(run);
     const outcome = halted === null ? run.outcomes.get(caseId) : { status: 'stopped', reason: halted };
@@ -1163,7 +1284,7 @@ export function createEngine({
   // clears slotFilled (factsOf), so the case is queued, the propose role fills the slot again, and the approval of the new proposal
   // is asked after that fill. Only a proposal that is waiting may be amended or rejected. A closed case takes neither, and Verify
   // has no amendment or rejection yet (limit (i) in the header).
-  function submitApproval(command) {
+  function submitApproval(command, supersede) {
     const { caseId, actor, type, payload } = command;
     const view = viewOf(snapshot(), caseId);
     if (view.state.state === 'Closed') return { ok: false, reason: 'case is closed and must not open again' };
@@ -1176,17 +1297,115 @@ export function createEngine({
       : ['evidence.rejection', { slot }];
     assertEvidence(written, writtenPayload);
     const run = newRun();
+    if (supersede) supersedeInterpret(run, caseId, view, type);
     appendEvent(run, caseId, actor, written, writtenPayload);
     const halted = advance(run);
     const outcome = halted === null ? run.outcomes.get(caseId) : { status: 'stopped', reason: halted };
     return { ok: true, events: run.appended, outcome };
   }
 
+  // The triage port is configured when it has the interpret method and both model ids. A missing part refuses, with no call.
+  const triageConfigured = () => typeof ports?.triage?.interpret === 'function' &&
+    nonEmpty(ports?.models?.propose) && nonEmpty(ports?.models?.gauge);
+
+  // Asks the user one question (U11; spec 6, 10.4 bullet 5). A waiting interpret question is not asked again: its id comes back with
+  // no new record. Otherwise the question counts against its slot's user_questions, or, in a state with no slot, against
+  // INTERPRET_QUESTION_LIMIT. The result carries the question and the reason, so the user is never left with a silent refusal.
+  function askUser(run, caseId, view, waiting, reason) {
+    const text = REASON_TEXT[reason];
+    const asking = (requestId) => ({
+      ok: true,
+      events: run.appended,
+      question: { requestId, text: QUESTION_TEXT, reason: text },
+      outcome: { status: 'waiting', caseId },
+    });
+    if (waiting !== null) return asking(waiting.requestId);
+    const slot = APPROVAL_SLOTS[view.state.state] ?? view.state.state;
+    const slotDef = getSlotDefinitions().slots[slot];
+    const interpreted = requestsOf(view, slot, 'interpret').length;
+    const used = slotDef === undefined ? interpreted : requestsOf(view, slot, 'ask_user').length + interpreted;
+    const limit = slotDef === undefined ? INTERPRET_QUESTION_LIMIT : slotDef.budget.user_questions;
+    const requestId = newRequestId();
+    if (!nonEmpty(requestId)) throw new TypeError('newRequestId must return a non-empty string');
+    if (used >= limit) {
+      // A refused question is a request too, so it is on the record with the budget reason (spec 10.3; parent ruling 2). It counts
+      // in the budget as every refused request does (requestsOf); the budget is already used up here, so no outcome changes.
+      const refusal = `${text} No more questions can be asked in this state.`;
+      appendRequest(run, caseId, { requestId, slot, kind: 'interpret', key: 'interpret', question: QUESTION_TEXT, outcome: 'refused', gates: [], refusal });
+      return { ok: false, reason: refusal };
+    }
+    appendRequest(run, caseId, { requestId, slot, kind: 'interpret', key: 'interpret', question: QUESTION_TEXT, outcome: 'waiting' });
+    return asking(requestId);
+  }
+
+  // Applies the one mapped event through submit, so every guard still applies (U11; spec 7.2). If an interpret question waits, the
+  // applied event closes it with an evidence.answer that carries the user's text. A refused event leaves the question open.
+  function applyMapped(caseId, text, type, waiting, run) {
+    const payload = type === AMEND ? { text } : {};
+    // No supersede here: the question is closed below with the user's text, so it is not closed twice.
+    const applied = runSubmit({ type, caseId, actor: USER, payload }, false);
+    if (!applied.ok) return { ok: false, reason: applied.reason };
+    const events = [...run.appended, ...applied.events];
+    if (waiting === null) return { ok: true, events, outcome: applied.outcome };
+    const answer = { requestId: waiting.requestId, key: waiting.key, answer: text };
+    assertEvidence('evidence.answer', answer);
+    const closing = newRun();
+    appendEvent(closing, caseId, USER, 'evidence.answer', answer, false);
+    return { ok: true, events: [...events, ...closing.appended], outcome: applied.outcome };
+  }
+
+  // Free text (U11; spec 6, 7.2). The triage role maps the text to one event of a closed list. A high-confidence mapping is applied
+  // through submit. A low-confidence, empty or malformed reading asks the user one question. Structured commands never reach this
+  // path (spec 10.2 bullet 6). Refusals come before any port call. Returns { ok: false, reason }, or { ok: true, events, outcome,
+  // question } where question is { requestId, text, reason } whenever a question is waiting for the user.
+  function submitText(command) {
+    const refusal = textCommandProblem(command);
+    if (refusal !== null) return { ok: false, reason: refusal };
+    const { caseId, text } = command;
+    const view = viewOf(snapshot(), caseId);
+    if (view.state.state === 'Closed') return { ok: false, reason: 'case is closed and must not open again' };
+    const askedUser = waitingRequestOf(view, 'ask_user');
+    if (askedUser !== null) {
+      return { ok: false, reason: `a question waits for an answer (requestId ${askedUser.requestId}); use the Answer command` };
+    }
+    // No event can come from free text in this state (Verify, Execute, or Define with no filled slot). No model call, no question.
+    const closed = closedEventsFor({ state: view.state.state, slotFilled: view.facts.slotFilled });
+    if (closed.length === 0) return { ok: false, reason: NO_ACTION_TEXT };
+    if (!triageConfigured()) return { ok: false, reason: 'the triage port or model is not configured' };
+    const waiting = waitingRequestOf(view, 'interpret');
+    const reply = callPort(ports, 'triage', 'interpret', {
+      caseId, text, events: closed, question: waiting === null ? null : QUESTION_TEXT,
+    });
+    const read = reply !== null && typeof reply === 'object' && reply.model === ports.models.gauge
+      ? parseInterpretation(reply, closed)
+      : { ok: false, reason: 'the reply did not come from the triage model' };
+    const run = newRun();
+    // Every triage call is recorded with its validation result (spec 10.2 bullet 12). The input is what the port received; the
+    // text is stored inline, as for the gauge (owner item e). Dropped types are counted, not stored, so their length is not kept.
+    // The record names the model that answered, so a foreign reply is recorded under its own model (review round 3, finding 1).
+    const answeredBy = modelNameOf(reply, ports.models.gauge);
+    appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
+      model: answeredBy,
+      input: { text, events: closed, question: waiting === null ? null : QUESTION_TEXT },
+      output: read.ok ? { candidates: read.candidates, droppedCount: read.dropped.length } : boundedRawOf(reply),
+      result: read.ok ? { ok: true, reason: null } : { ok: false, reason: read.reason },
+    }), false);
+    if (!read.ok) return askUser(run, caseId, view, waiting, 'malformed');
+    const decision = decide(read.candidates);
+    if (decision.kind === 'ask') return askUser(run, caseId, view, waiting, decision.reason);
+    return applyMapped(caseId, text, decision.type, waiting, run);
+  }
+
+  // Every structured command closes a waiting interpret question first (U11; limit (r)). Only applyMapped runs without that.
   function submit(command) {
+    return runSubmit(command, true);
+  }
+
+  function runSubmit(command, supersede) {
     const refusal = commandProblem(command);
     if (refusal !== null) return { ok: false, reason: refusal };
-    if (command.type === ANSWER) return submitAnswer(command);
-    if (command.type === AMEND || command.type === REJECT) return submitApproval(command);
+    if (command.type === ANSWER) return submitAnswer(command, supersede);
+    if (command.type === AMEND || command.type === REJECT) return submitApproval(command, supersede);
     const { caseId, type, payload, actor } = command;
     const snap = snapshot();
     const view = viewOf(snap, caseId, kindOf(type));
@@ -1197,6 +1416,7 @@ export function createEngine({
       if (why !== null) return { ok: false, reason: why };
     }
     const run = newRun();
+    if (supersede) supersedeInterpret(run, caseId, view, type);
     appendEvent(run, caseId, actor, type, payload);
     const halted = advance(run);
     const outcome = halted === null ? run.outcomes.get(caseId) : { status: 'stopped', reason: halted };
@@ -1205,6 +1425,7 @@ export function createEngine({
 
   return Object.freeze({
     submit,
+    submitText,
     state: (caseId) => viewOf(snapshot(), caseId).state,
     facts: (caseId) => viewOf(snapshot(), caseId).facts,
     steps: (caseId) => {
