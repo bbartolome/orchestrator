@@ -389,3 +389,18 @@ describe('U9 coaches: the attempt coach of a failed answer survives a request (s
     assert.deepEqual(w.toolCalls, [{ caseId: 'c1', tool: 'search_graph', arguments: { query: 'page' } }]);
   });
 });
+
+describe('U9 a waiting question is not asked twice (spec 9.5; parent ruling 3)', () => {
+  it('a re-run of the case while the question waits returns the same request id, with no second record and no second spend', (t) => {
+    const w = world(t, { replies: [question(), question(), PASSING] });
+    w.fill();
+    // Closing a child task queues its parent, so the Plan fill runs again while req-1 still waits for the user.
+    w.record.append({ caseId: 't1', actor: { kind: 'system' }, type: 'task.created', payload: { parentCaseId: 'c1', workItemId: 'w1' } });
+    const closed = w.engine.submit({ type: 'task.abandoned', caseId: 't1', actor: { kind: 'system' }, payload: {} });
+    assert.equal(closed.ok, true);
+    assert.equal(w.proposeArgs.length, 2, 'the fill ran again, so the propose role was asked again');
+    assert.deepEqual(requestsOf(w.record).map((r) => [r.requestId, r.outcome]), [['req-1', 'waiting']], 'no second record for the same question');
+    const answered = w.engine.submit({ type: 'answer', caseId: 'c1', actor: USER, payload: { requestId: 'req-1', answer: 'The page is /about.' } });
+    assert.equal(answered.ok, true, 'the question that was asked is the one the user answers');
+  });
+});

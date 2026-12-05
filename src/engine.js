@@ -41,7 +41,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
 import { legalSteps, selectStep } from './legal-steps.js';
 import { NECESSITY_CRITERION, NOT_SURE_COACH, REQUEST_REFUSED_COACH, getSlotDefinitions, readEnvelope } from './slot-contracts.js';
-import { READ_ONLY_TOOLS, runGates } from './request-gates.js';
+import { READ_ONLY_TOOLS, requestKey, runGates } from './request-gates.js';
 import { checkPlanFilesInGraph, checkPlanCriteriaCovered, checkPlanNoCycles, fillCoachText } from './code-criteria.js';
 import { VERDICTS, answerStringsOf, checkModelsDiffer, gaugeProblem, readGaugeVerdict } from './gauge.js';
 
@@ -316,6 +316,21 @@ function requestsOf(view, slot, kind) {
     .filter(({ event, index }) => event.type === 'evidence.request' && event.payload.slot === slot &&
       event.payload.kind === kind && event.payload.outcome !== 'known' && index > view.entryIndex)
     .map(({ event }) => event.payload);
+}
+
+// The request id of a question of this slot that still waits for the user, with this key, since the entry into the current state, or
+// null (U9; parent ruling 3). A question that has an answer is not waiting: its answer makes it known at gate 4. A re-run of the fill
+// while the question waits returns this request id, with no new record and no spend.
+function openRequestOf(view, slot, key) {
+  const answered = new Set(view.evidence
+    .filter(({ event }) => event.type === 'evidence.answer')
+    .map(({ event }) => event.payload.requestId));
+  const open = view.evidence
+    .filter(({ event, index }) => event.type === 'evidence.request' && event.payload.slot === slot &&
+      event.payload.outcome === 'waiting' && event.payload.key === key && index > view.entryIndex)
+    .map(({ event }) => event.payload.requestId)
+    .find((id) => !answered.has(id));
+  return open ?? null;
 }
 
 // True when a request key of one slot is known for a second time since the entry into the current state (U9). The first known hit
@@ -802,6 +817,9 @@ export function createEngine({
   // { status: 'blocked', reason }. used counts the requests of this kind since the state entry, refused ones included.
   function examineRequest(run, caseId, slot, slotDef, envelope) {
     const view = viewOf(snapshot(), caseId);
+    // A question that still waits for the user is not asked again: its request id comes back, with no record and no spend (U9).
+    const open = openRequestOf(view, slot, requestKey(envelope));
+    if (open !== null) return { status: 'waiting', requestId: open };
     const used = requestsOf(view, slot, envelope.kind).length;
     const limit = slotDef.budget[envelope.kind === 'ask_user' ? 'user_questions' : 'tool_requests'];
     const ran = runGates({ request: envelope, slotDef, view, used, allowlist: readOnlyTools });
