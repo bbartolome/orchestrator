@@ -135,6 +135,8 @@ import { VERDICTS, answerStringsOf, checkModelsDiffer, gaugeProblem, readGaugeVe
 import { NO_ACTION_TEXT, QUESTION_TEXT, REASON_TEXT, closedEventsFor, decide, parseInterpretation } from './interpret.js';
 import { WORK_AREA, checkToolCall, scopeFiles, workAreaProblem } from './scope.js';
 import { CONTENT_CLASSES, MODEL_ROLES, checkEgress, checkNoSecrets, stripReasoning, toPlainData } from './data-control.js';
+import { SETTINGS_EVENT, createEgressStore, settingsEventProblem } from './egress-store.js';
+import { checkNames, isSettingsCaseId, repositoryIdProblem, settingsCaseId, validateSetting } from './profiles.js';
 
 // The limit on code work in Integrate, counted from each entry into Integrate. A placeholder; U8 keeps it.
 export const INTEGRATE_MAX_ATTEMPTS = 3;
@@ -569,6 +571,7 @@ function approvalCommandProblem(command) {
 // Returns why a command is refused before any rule is read, or null when it is structured.
 function commandProblem(command) {
   if (!isPlainObject(command)) return 'command must be an object';
+  if (isSettingsCaseId(command.caseId)) return 'a settings case takes no command (U19)';
   if (Object.hasOwn(command, 'text')) return 'free text goes through submitText (U11), never through submit';
   if (!nonEmpty(command.type)) return 'command type must be a non-empty string';
   if (command.type === ANSWER) return answerCommandProblem(command);
@@ -584,6 +587,7 @@ function commandProblem(command) {
 // like an answer (ANSWER_MAX_LENGTH). Checked before any port call.
 function textCommandProblem(command) {
   if (!isPlainObject(command)) return 'command must be an object';
+  if (isSettingsCaseId(command.caseId)) return 'a settings case takes no command (U19)';
   if (Object.keys(command).sort().join(',') !== 'actor,caseId,text') return 'the free text command is exactly caseId, actor and text';
   const actorWhy = commandActorProblem(command.actor);
   if (actorWhy !== null) return actorWhy;
@@ -757,19 +761,25 @@ export function answerWrites(slotDef, slot, body) {
   return { evidence: [['evidence.slot_filled', { slot }]] };
 }
 
-// The data egress option (U17; spec 10.7 bullet 5). Undefined, or a plain object with a modelKinds plain object (keys are model roles,
-// values are 'local' or 'cloud') and a setting property. The setting is checked when a call is made (checkEgress). Returns the reason
-// the option is refused, or null.
-function egressOptionProblem(egress) {
-  if (egress === undefined) return null;
-  if (!isPlainObject(egress)) return 'egress must be a plain object';
-  if (!Object.hasOwn(egress, 'setting')) return 'egress must have a setting property';
-  if (!isPlainObject(egress.modelKinds)) return 'egress.modelKinds must be a plain object';
-  if (!Object.keys(egress.modelKinds).every((role) => MODEL_ROLES.includes(role))) return 'egress.modelKinds keys must be model roles';
-  if (!Object.values(egress.modelKinds).every((kind) => kind === 'local' || kind === 'cloud')) {
-    return "egress.modelKinds values must be 'local' or 'cloud'";
+// The model names of a ports.models object, in the shape checkNames reads (U19, decision e). Triage and code are optional here.
+function namesOf(models) {
+  return { propose: models.propose, gauge: models.gauge, triage: models.triage, code: models.code };
+}
+
+// The error of an option that U19 removed. The per-engine egress option is gone: the setting comes from the settings events of the record.
+export class RemovedOptionError extends TypeError {
+  constructor(option) {
+    super(`the ${option} option is removed (U19): the egress setting comes from the settings events of the record`);
+    this.name = 'RemovedOptionError';
   }
-  return null;
+}
+
+// The error of a settings case used as a case (U19, parent condition 5): a settings case has no state, no steps and no resume.
+export class SettingsCaseError extends Error {
+  constructor(caseId) {
+    super(`${caseId} is a settings case, not a case: it has no state, no steps and cannot be resumed`);
+    this.name = 'SettingsCaseError';
+  }
 }
 
 // The content classes of a gauge call (U17, decision B): the repository, the user's answers and the case. Frozen. The judge call and the gauge
@@ -804,23 +814,36 @@ export function createEngine({
   legalStepsOf = legalSteps,
   // The work area of code work (U16, spec 10.7 bullet 4). Frozen and network-off by default. Only a test passes another descriptor.
   workArea = WORK_AREA,
-  // The data egress setting and the kind (local or cloud) of each model role (U17; spec 10.7 bullet 5). Undefined by default: then
-  // every role is cloud and the setting is missing, so every model-role call is refused. A test passes a local kind for its roles.
+  // The repository this engine serves (U19, decision d). Required: a non-empty id with no colon and no whitespace. The egress setting and
+  // the kind of each role are read from the settings events of this repository in the record (U19; spec 10.7 bullet 5).
+  repositoryId,
+  // Removed in U19. Passing it is refused, so a caller that still sends it gets a named error and not a silent default.
   egress,
 }) {
+  if (egress !== undefined) throw new RemovedOptionError('egress');
   // When the model ids are given, the gauge model must differ from the propose model (spec 10.2 bullet 11). Refused here,
   // at construction, before any call.
   if (ports?.models !== undefined) {
     const why = checkModelsDiffer(ports.models?.propose, ports.models?.gauge);
     if (why !== null) throw new TypeError(why);
   }
-  // The egress option is checked here, at construction, before any call (U17). The setting is kept as a copy of its plain data, so a later
-  // change to the caller's object does not change the gate. A setting that cannot be copied throws a TypeError here.
-  const egressWhy = egressOptionProblem(egress);
-  if (egressWhy !== null) throw new TypeError(egressWhy);
-  const egressConfig = egress === undefined
-    ? null
-    : Object.freeze({ setting: toPlainData(egress.setting), modelKinds: Object.freeze({ ...egress.modelKinds }) });
+  // The repository id is checked here, at construction (U19, decision d). The egress store is rebuilt once from the settings events of this
+  // repository in the record (U19, decision f): an invalid settings event throws here, before any call. After construction the store
+  // changes only through setRepositorySetting, and each model-role call reads it at the call.
+  const idWhy = repositoryIdProblem(repositoryId);
+  if (idWhy !== null) throw new TypeError(idWhy);
+  const egressStore = createEgressStore();
+  for (const event of record.byCase(settingsCaseId(repositoryId))) {
+    const replayed = egressStore.apply(event);
+    if (!replayed.ok) throw new TypeError(`a settings event of this repository is refused on replay: ${replayed.reason}`);
+  }
+  // The model names are checked only when ports.models is given, as checkModelsDiffer is above (U19, decision e). A stored profile then
+  // needs the names it needs.
+  const startSettings = egressStore.get(repositoryId);
+  if (ports?.models !== undefined && startSettings !== undefined) {
+    const namesWhy = checkNames(startSettings.profile, namesOf(ports.models));
+    if (namesWhy !== null) throw new TypeError(namesWhy);
+  }
   // Every event in global order, with its global index, grouped by case.
   function snapshot() {
     const all = record.all();
@@ -1153,11 +1176,14 @@ export function createEngine({
   // is written once. Returns null when the call may go. A refused call writes its evidence.egress_refused into run and returns the blocked
   // result (isGateBlock). Decision B: a refusal that the case already has with the same role and reason is not written again, for every caller.
   function egressGate(run, caseId, role, classes) {
+    // The kind comes from the stored kinds of this repository, never from a model name (U19). No entry gives the cloud kind and no setting,
+    // so the call is refused as having no egress context.
+    const current = egressStore.get(repositoryId);
     const verdict = checkEgress({
       role,
-      modelKind: egressConfig?.modelKinds[role] ?? 'cloud',
+      modelKind: current?.kinds[role] ?? 'cloud',
       classes,
-      setting: egressConfig?.setting,
+      setting: current?.setting,
     });
     if (verdict.ok) return null;
     const seen = record.byCase(caseId).some(({ type, payload }) =>
@@ -2066,12 +2092,73 @@ export function createEngine({
     });
   }
 
+  // The settings command (U19; decision b, parent conditions 2 to 4). It writes one settings.changed event on the settings case of this
+  // repository, through the one record append (storeEvent), with no requeue. It does not go through checkEvent: the settings case is not
+  // a work case. Everything is checked before the write (the shape, the names, the actor and the secret check), so a refused command
+  // writes nothing. The store changes only through apply, after the append.
+  function setRepositorySetting(command) {
+    if (!isPlainObject(command)) return { ok: false, reason: 'command must be an object' };
+    if (command.repositoryId !== repositoryId) return { ok: false, reason: "repositoryId is not this engine's repository" };
+    const base = { repositoryId: command.repositoryId, profile: command.profile, setting: command.setting };
+    const payload = Object.hasOwn(command, 'kinds') ? { ...base, kinds: command.kinds } : base;
+    const shapeWhy = validateSetting(payload);
+    if (shapeWhy !== null) return { ok: false, reason: shapeWhy };
+    if (ports?.models !== undefined) {
+      const namesWhy = checkNames(payload.profile, namesOf(ports.models));
+      if (namesWhy !== null) return { ok: false, reason: namesWhy };
+    }
+    let plain;
+    try {
+      plain = toPlainData(payload);
+    } catch {
+      return { ok: false, reason: 'payload cannot be read' };
+    }
+    const caseId = settingsCaseId(repositoryId);
+    const eventWhy = settingsEventProblem({ caseId, type: SETTINGS_EVENT, actor: command.actor, payload: plain });
+    if (eventWhy !== null) return { ok: false, reason: eventWhy };
+    const run = newRun();
+    const stored = storeEvent(run, caseId, command.actor, SETTINGS_EVENT, plain, false);
+    const applied = egressStore.apply(stored);
+    if (!applied.ok) throw new Error(`the stored settings event was not applied: ${applied.reason}`);
+    return { ok: true, events: run.appended };
+  }
+
+  // resume (U19; decision c, parent condition 4). It runs a case again after a settings change. It accepts only a case whose latest
+  // event is an evidence.egress_refused: the case stopped at a refused call, and nothing has moved since. The case then runs as any
+  // queued case does: the gate, the step budget and the attempt counts are those of a first call. It writes no event of its own.
+  function resume(caseId) {
+    if (isSettingsCaseId(caseId)) throw new SettingsCaseError(caseId);
+    const snap = snapshot();
+    const entries = snap.byCase.get(caseId) ?? [];
+    if (entries.length === 0) return { ok: false, reason: 'unknown case' };
+    const view = viewOf(snap, caseId);
+    if (view.state.state === 'Closed') return { ok: false, reason: 'case is closed and must not open again' };
+    if (entries.at(-1).event.type !== 'evidence.egress_refused') {
+      return { ok: false, reason: 'the case is not blocked by an egress refusal' };
+    }
+    const run = newRun();
+    enqueue(run, caseId);
+    const halted = advance(run);
+    const outcome = halted === null ? run.outcomes.get(caseId) : { status: 'stopped', reason: halted };
+    return { ok: true, events: run.appended, outcome };
+  }
+
+  // A settings case is not a case (U19, parent condition 5): its state, facts and steps are refused with the named error.
   return Object.freeze({
     submit,
     submitText,
-    state: (caseId) => viewOf(snapshot(), caseId).state,
-    facts: (caseId) => viewOf(snapshot(), caseId).facts,
+    setRepositorySetting,
+    resume,
+    state: (caseId) => {
+      if (isSettingsCaseId(caseId)) throw new SettingsCaseError(caseId);
+      return viewOf(snapshot(), caseId).state;
+    },
+    facts: (caseId) => {
+      if (isSettingsCaseId(caseId)) throw new SettingsCaseError(caseId);
+      return viewOf(snapshot(), caseId).facts;
+    },
     steps: (caseId) => {
+      if (isSettingsCaseId(caseId)) throw new SettingsCaseError(caseId);
       const view = viewOf(snapshot(), caseId);
       return legalStepsOf(view.state, view.lastEvent, view.facts);
     },

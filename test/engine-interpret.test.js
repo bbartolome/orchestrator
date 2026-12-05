@@ -7,7 +7,7 @@ import { ANSWER_MAX_LENGTH, INTERPRET_QUESTION_LIMIT, MODEL_NAME_LIMIT, RAW_REPL
 import { openEventRecord } from '../src/event-record.js';
 import { answerStringsOf } from '../src/gauge.js';
 import { NO_ACTION_TEXT, QUESTION_TEXT, REASON_TEXT } from '../src/interpret.js';
-import { localEgress } from './egress-helper.js';
+import { localEgress, storeEgress } from './egress-helper.js';
 
 // U11: free text goes through engine.submitText (spec 6, 7.2, 10.2 bullets 6 and 12). The triage role maps a reply to a closed
 // list of events with confidences: a high-confidence mapping is applied through submit, a low-confidence or malformed reading asks
@@ -79,7 +79,7 @@ function fakePorts({ withGauge = false, models = { propose: 'fake-propose', gaug
 function setup(t, options) {
   const record = openEventRecord(tmpDir(t));
   const { ports, box } = fakePorts(options);
-  const engine = createEngine({ egress: localEgress, record, ports });
+  const engine = createEngine({ ...storeEgress(record), record, ports });
   return { record, engine, ports, calls: ports.calls, box };
 }
 

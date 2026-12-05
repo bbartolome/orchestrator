@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createEngine, evidenceProblem } from '../src/engine.js';
 import { openEventRecord } from '../src/event-record.js';
-import { localEgress } from './egress-helper.js';
+import { TEST_REPO, localEgress, storeEgress } from './egress-helper.js';
 
 // U18: the records of model calls and of attempts (spec 10.2 bullet 12; spec 10.3 bullet 18). Every port is a fake and the record is real,
 // in a temp directory. No test makes a model, network or clock call. The secret fixture is built at run time from fragments.
@@ -71,7 +71,8 @@ function planWorld(t, {
       },
     };
   }
-  const engine = createEngine({ egress: noEgress ? undefined : localEgress, record, ports });
+  if (!noEgress) storeEgress(record);
+  const engine = createEngine({ repositoryId: TEST_REPO, record, ports });
   seed(record, 'c1', USER, 'change.created');
   seed(record, 'c1', USER, 'change.accepted');
   seed(record, 'c1', SYSTEM, 'evidence.slot_filled', { slot: 'requirements', requirementIds: ['r1'] });
@@ -214,7 +215,7 @@ function codeWorld(t, runReply) {
       },
     },
   };
-  const engine = createEngine({ egress: localEgress, record, ports });
+  const engine = createEngine({ ...storeEgress(record), record, ports });
   seed(record, 'c1', USER, 'change.created');
   seed(record, 'c1', USER, 'change.accepted');
   seed(record, 'c1', SYSTEM, 'evidence.slot_filled', { slot: 'requirements' });
@@ -262,7 +263,7 @@ describe('U18 refused triage reply (the U17 gap; spec 10.2 bullet 12; Navigator 
       triage: { interpret: () => reply, choose: () => ({ model: 'fake-gauge', choice: null }) },
       models: { propose: 'fake-propose', gauge: 'fake-gauge' },
     };
-    const engine = createEngine({ egress: localEgress, record, ports });
+    const engine = createEngine({ ...storeEgress(record), record, ports });
     assert.equal(engine.submit(cmd('change.created', 'c1')).ok, true);
     const result = engine.submitText({ caseId: 'c1', actor: USER, text: 'yes, go ahead' });
     assert.equal(result.outcome.status, 'blocked');
