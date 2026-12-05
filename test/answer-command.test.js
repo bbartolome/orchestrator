@@ -6,6 +6,7 @@ import path from 'node:path';
 import { ANSWER_MAX_LENGTH, createEngine } from '../src/engine.js';
 import { openEventRecord } from '../src/event-record.js';
 import { answerStringsOf } from '../src/gauge.js';
+import { localEgress } from './egress-helper.js';
 
 // The Answer command (U9; spec 9.5, 10.4). The user answers one waiting question, named by requestId. Fake ports only: a scripted
 // propose role and a fake gauge. No model call and no network call. Approval is U10's; nothing here approves anything.
@@ -48,7 +49,7 @@ function world(t, replies) {
       }),
     },
   };
-  const engine = createEngine({ record, ports, newRequestId: () => `req-${++seq}` });
+  const engine = createEngine({ egress: localEgress, record, ports, newRequestId: () => `req-${++seq}` });
   record.append({ caseId: 'c1', actor: USER, type: 'change.created', payload: {} });
   record.append({ caseId: 'c1', actor: USER, type: 'change.accepted', payload: {} });
   record.append({ caseId: 'c1', actor: { kind: 'system' }, type: 'evidence.slot_filled', payload: { slot: 'requirements', requirementIds: ['r1'] } });

@@ -9,3 +9,4 @@ export { ONTOLOGY, ONTOLOGY_VERSION, validateOntology } from './ontology.js';
 export { POLICY_RULES, POLICY_RANK, POLICY_VERSION, evaluatePolicyRules, forbiddenMembers, orderPolicyResults, scopeMembers, validatePolicyRules } from './policy-rules.js';
 export { workItemReady, criteriaHaveEvidence, noBlockerOpen, objectivesHaveTests, noChildOpen, mandatoryTasksDone } from './closed-checks.js';
 export { WORK_AREA, checkToolCall, normalizePath, scopeFiles, workAreaProblem } from './scope.js';
+export { MODEL_ROLES, CONTENT_CLASSES, GUARDED_ARTEFACTS, checkEgress, stripReasoning, toPlainData, checkNoSecrets, canChange } from './data-control.js';

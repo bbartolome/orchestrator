@@ -7,6 +7,7 @@ import { answerWrites, createEngine, evidenceProblem } from '../src/engine.js';
 import { openEventRecord } from '../src/event-record.js';
 import { legalSteps } from '../src/legal-steps.js';
 import { getSlotDefinitions } from '../src/slot-contracts.js';
+import { localEgress } from './egress-helper.js';
 
 // Spec 6, 10.2 and 12. Every port is a fake. The record is a real store in a temp directory.
 const USER = { kind: 'user' };
@@ -88,7 +89,7 @@ function setup(t, { engineOptions = {}, portOptions = {} } = {}) {
   const dir = tmpDir(t);
   const record = openEventRecord(dir);
   const ports = fakePorts(record, portOptions);
-  const engine = createEngine({ record, ports, ...engineOptions });
+  const engine = createEngine({ egress: localEgress, record, ports, ...engineOptions });
   return { dir, record, ports, engine };
 }
 
@@ -152,7 +153,7 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
         },
       },
     };
-    const engine = createEngine({ record, ports, legalStepsOf: tieRules });
+    const engine = createEngine({ egress: localEgress, record, ports, legalStepsOf: tieRules });
     const result = engine.submit(cmd('change.created', 'c1'));
     assert.equal(asked, 1);
     assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call']);
@@ -168,7 +169,7 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
     const record = openEventRecord(tmpDir(t));
     const ports = { ...fakePorts(record), triage };
     if (!models) delete ports.models;
-    const engine = createEngine({ record, ports, legalStepsOf: tieRules });
+    const engine = createEngine({ egress: localEgress, record, ports, legalStepsOf: tieRules });
     return { record, engine, result: engine.submit(cmd('change.created', 'c1')) };
   }
   const REFUSED = 'the reply did not come from the triage model';
@@ -231,7 +232,7 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
     const record = openEventRecord(tmpDir(t));
     let asked = 0;
     const ports = { ...fakePorts(record), triage: { choose: () => { asked += 1; return { model: 'same', choice: TIE[0] }; } } };
-    const engine = createEngine({ record, ports, legalStepsOf: tieRules });
+    const engine = createEngine({ egress: localEgress, record, ports, legalStepsOf: tieRules });
     // The constructor refuses equal ids, so the ids are made equal after it, as a later change to ports could do.
     ports.models = { propose: 'same', gauge: 'same' };
     const result = engine.submit(cmd('change.created', 'c1'));
@@ -252,8 +253,8 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
     seedPlanned(record, 'c1');
     seed(record, 'c1', USER, 'change.plan_approved');
     seed(record, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
-    const first = createEngine({ record, ports: fakePorts(record) });
-    const second = createEngine({ record: openEventRecord(dir), ports: fakePorts(record) });
+    const first = createEngine({ egress: localEgress, record, ports: fakePorts(record) });
+    const second = createEngine({ egress: localEgress, record: openEventRecord(dir), ports: fakePorts(record) });
     for (const caseId of ['c1', 'k1']) {
       assert.deepEqual(second.steps(caseId), first.steps(caseId));
       assert.deepEqual(second.facts(caseId), first.facts(caseId));
@@ -347,7 +348,7 @@ describe('engine: write path, refusals and actor rules (spec 10.1, 10.4, 12.2)',
 
   it('a port that a step needs and that is missing throws a TypeError', (t) => {
     const record = openEventRecord(tmpDir(t));
-    const engine = createEngine({ record, ports: { triage: { choose: () => assert.fail('no triage') } } });
+    const engine = createEngine({ egress: localEgress, record, ports: { triage: { choose: () => assert.fail('no triage') } } });
     engine.submit(cmd('change.created', 'c1'));
     assert.throws(() => engine.submit(cmd('change.accepted', 'c1')), TypeError);
   });

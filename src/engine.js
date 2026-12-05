@@ -126,6 +126,7 @@ import { checkPlanFilesInGraph, checkPlanCriteriaCovered, checkPlanNoCycles, fil
 import { VERDICTS, answerStringsOf, checkModelsDiffer, gaugeProblem, readGaugeVerdict } from './gauge.js';
 import { NO_ACTION_TEXT, QUESTION_TEXT, REASON_TEXT, closedEventsFor, decide, parseInterpretation } from './interpret.js';
 import { WORK_AREA, checkToolCall, scopeFiles, workAreaProblem } from './scope.js';
+import { CONTENT_CLASSES, MODEL_ROLES, checkEgress, checkNoSecrets, stripReasoning, toPlainData } from './data-control.js';
 
 // The limit on code work in Integrate, counted from each entry into Integrate. A placeholder; U8 keeps it.
 export const INTEGRATE_MAX_ATTEMPTS = 3;
@@ -359,6 +360,35 @@ const rulesVersionsProblem = (p) => (Object.keys(p).sort().join(',') === RULES_V
   ? null
   : 'payload is exactly ontology and policy, each a non-empty string');
 
+// U17 (spec 10.7 bullet 5): the payload of evidence.egress_refused is exactly role, reason and classes. The role is a model role, the
+// reason is one the gate gives, and classes lists content classes (it may be empty).
+const EGRESS_REFUSED_KEYS = 'classes,reason,role';
+const egressRefusedProblem = (p) => {
+  if (Object.keys(p).sort().join(',') !== EGRESS_REFUSED_KEYS) return 'payload is exactly role, reason and classes';
+  if (!MODEL_ROLES.includes(p.role)) return 'role must be a model role';
+  if (p.reason !== 'egress_denied' && p.reason !== 'no_egress_context') return 'reason must be egress_denied or no_egress_context';
+  if (!Array.isArray(p.classes) || !Array.from(p.classes).every((c) => CONTENT_CLASSES.includes(c))) return 'classes must be content classes';
+  return null;
+};
+
+// U17 (spec 10.7 bullet 6): the payload of evidence.secret_refused is exactly path, pattern and source. The path and the pattern name what was
+// refused (checkNoSecrets), never its value. The source is the type of the write that was refused: an evidence type or a transition type, or
+// user_text for free text that submitText refused before any model call.
+const SECRET_REFUSED_KEYS = 'path,pattern,source';
+const USER_TEXT_SOURCE = 'user_text';
+const SECRET_PATTERNS = Object.freeze([
+  'private_key', 'aws_access_key', 'github_token', 'github_pat', 'api_key_sk', 'slack_token', 'jwt', 'secret_named_key', 'not_a_reference',
+  'unreadable',
+]);
+const secretRefusedProblem = (p) => {
+  if (Object.keys(p).sort().join(',') !== SECRET_REFUSED_KEYS) return 'payload is exactly path, pattern and source';
+  if (!nonEmpty(p.path)) return 'path must be a non-empty string';
+  if (!SECRET_PATTERNS.includes(p.pattern)) return 'pattern must be a secret pattern name';
+  const isSource = typeof p.source === 'string' &&
+    (p.source === USER_TEXT_SOURCE || Object.hasOwn(EVIDENCE_RULES, p.source) || TRANSITION_RE.test(p.source));
+  return isSource ? null : 'source must be user_text, an evidence type or a transition type';
+};
+
 // The evidence vocabulary (validated on write). The engine writes these. Most carry the system actor. An answer, an amendment and a
 // rejection carry the user's actor, because the user made them.
 const EVIDENCE_RULES = {
@@ -388,6 +418,10 @@ const EVIDENCE_RULES = {
   'evidence.model_call': (p) => (nonEmpty(p.role) && nonEmpty(p.model) ? null : 'role and model must be non-empty strings'),
   // U14 (spec 10.6 bullet 2): the rule versions one inference used. The system actor writes it, once per inference use.
   'evidence.rules_versions': rulesVersionsProblem,
+  // U17 (spec 10.7 bullet 5): a model-role call the egress gate refused. The payload is exactly role, reason and classes.
+  'evidence.egress_refused': egressRefusedProblem,
+  // U17 (spec 10.7 bullet 6): a write that the secret check refused. The engine writes it with the raw append, never through the check.
+  'evidence.secret_refused': secretRefusedProblem,
 };
 // The evidence the code port may write, per state. Any other type, in any state, is refused.
 const CODE_EVIDENCE = {
@@ -407,6 +441,22 @@ function assertEvidence(type, payload) {
   const why = evidenceProblem(type, payload);
   if (why !== null) throw new TypeError(`${type}: ${why}`);
 }
+
+// The error a write throws when its payload holds a secret value (U17, decision B). It names the case, the type of the refused write (source),
+// and the reason, path and pattern of the problem, which never hold the value. Only the engine's submit paths and step runner catch it. Each
+// one ends its case as blocked (blockBySecret), so it is never returned to a caller as an error.
+class SecretRefusal extends Error {
+  constructor({ caseId, source, reason, path, pattern }) {
+    super('a payload holds a secret value; nothing was stored');
+    this.name = 'SecretRefusal';
+    this.caseId = caseId;
+    this.source = source;
+    this.reason = reason;
+    this.path = path;
+    this.pattern = pattern;
+  }
+}
+const SECRET_REASON = 'secret_in_payload';
 
 // U4 minimal shape; U18 owns the format. Add fields only; never rename or remove.
 // A triage choice holds only {action, target, slot} of steps in input and output, never case text or reasoning. A
@@ -675,6 +725,37 @@ export function answerWrites(slotDef, slot, body) {
   return { evidence: [['evidence.slot_filled', { slot }]] };
 }
 
+// The data egress option (U17; spec 10.7 bullet 5). Undefined, or a plain object with a modelKinds plain object (keys are model roles,
+// values are 'local' or 'cloud') and a setting property. The setting is checked when a call is made (checkEgress). Returns the reason
+// the option is refused, or null.
+function egressOptionProblem(egress) {
+  if (egress === undefined) return null;
+  if (!isPlainObject(egress)) return 'egress must be a plain object';
+  if (!Object.hasOwn(egress, 'setting')) return 'egress must have a setting property';
+  if (!isPlainObject(egress.modelKinds)) return 'egress.modelKinds must be a plain object';
+  if (!Object.keys(egress.modelKinds).every((role) => MODEL_ROLES.includes(role))) return 'egress.modelKinds keys must be model roles';
+  if (!Object.values(egress.modelKinds).every((kind) => kind === 'local' || kind === 'cloud')) {
+    return "egress.modelKinds values must be 'local' or 'cloud'";
+  }
+  return null;
+}
+
+// The content classes of a gauge call (U17, decision B): the repository, the user's answers and the case. Frozen. The judge call and the gauge
+// pre-flight of fillSlot send the same list.
+const GAUGE_CLASSES = Object.freeze(['repository', 'user', 'case']);
+
+// The content classes of a code call (U17; spec 10.7 bullet 5): the repository and the case. Frozen. The pre-check of codeWork and every
+// code call through gatedCall send the same list.
+const CODE_CLASSES = Object.freeze(['repository', 'case']);
+
+// The content classes of a propose call (U17, decision A). The repository and the case are always sent. The user class is sent when the
+// context holds data that is not a tool result: a user answer or amendment (answerContextOf), or an item of any kind other than tool_result.
+// The known and sent results of this fill are tool_result items, and they add nothing. The items carry no origin field, so the kind gives it.
+const TOOL_RESULT_KIND = 'tool_result';
+const proposeClassesOf = (context) => (context.some((item) => item.kind !== TOOL_RESULT_KIND)
+  ? ['repository', 'case', 'user']
+  : ['repository', 'case']);
+
 export function createEngine({
   record,
   ports,
@@ -691,6 +772,9 @@ export function createEngine({
   legalStepsOf = legalSteps,
   // The work area of code work (U16, spec 10.7 bullet 4). Frozen and network-off by default. Only a test passes another descriptor.
   workArea = WORK_AREA,
+  // The data egress setting and the kind (local or cloud) of each model role (U17; spec 10.7 bullet 5). Undefined by default: then
+  // every role is cloud and the setting is missing, so every model-role call is refused. A test passes a local kind for its roles.
+  egress,
 }) {
   // When the model ids are given, the gauge model must differ from the propose model (spec 10.2 bullet 11). Refused here,
   // at construction, before any call.
@@ -698,6 +782,13 @@ export function createEngine({
     const why = checkModelsDiffer(ports.models?.propose, ports.models?.gauge);
     if (why !== null) throw new TypeError(why);
   }
+  // The egress option is checked here, at construction, before any call (U17). The setting is kept as a copy of its plain data, so a later
+  // change to the caller's object does not change the gate. A setting that cannot be copied throws a TypeError here.
+  const egressWhy = egressOptionProblem(egress);
+  if (egressWhy !== null) throw new TypeError(egressWhy);
+  const egressConfig = egress === undefined
+    ? null
+    : Object.freeze({ setting: toPlainData(egress.setting), modelKinds: Object.freeze({ ...egress.modelKinds }) });
   // Every event in global order, with its global index, grouped by case.
   function snapshot() {
     const all = record.all();
@@ -880,7 +971,33 @@ export function createEngine({
   // The only write path: every event the engine writes goes through here. A case that gets an
   // event is queued again, and so is its parent. A model call does not change any fact, so it is
   // not queued: queuing it would ask triage again for the same tie.
+  // U17 (spec 10.7 bullet 6; decision A): a plain-object payload is copied once. That one copy is scanned for secret values and is the data
+  // written and returned, so a getter is read once and the scanned data is the written data. A copy that cannot be made, or a secret in it,
+  // throws a SecretRefusal, and nothing is stored. A payload that is not a plain object goes to the record unchanged, and the record refuses it.
   function appendEvent(run, caseId, actor, type, payload, requeue = true) {
+    return storeEvent(run, caseId, actor, type, scannedCopy(caseId, type, payload), requeue);
+  }
+
+  // The copy of a plain-object payload that is scanned and written (U17, decision A). A copy that cannot be made, or a secret in it, throws
+  // a SecretRefusal for the source. Any other value is returned unchanged.
+  function scannedCopy(caseId, source, payload) {
+    if (!isPlainObject(payload)) return payload;
+    let plain;
+    try {
+      plain = toPlainData(payload);
+    } catch {
+      throw new SecretRefusal({ caseId, source, reason: SECRET_REASON, path: '$', pattern: 'unreadable' });
+    }
+    const problem = checkNoSecrets(plain);
+    if (problem !== null) {
+      throw new SecretRefusal({ caseId, source, reason: problem.reason, path: problem.path, pattern: problem.pattern });
+    }
+    return plain;
+  }
+
+  // The one call to the record's append (spec 12.2). Its callers are appendEvent, after the checks, and recordSecretRefusal, which writes
+  // the refusal without the check (U17). Nothing else writes to the record.
+  function storeEvent(run, caseId, actor, type, payload, requeue) {
     const stored = record.append({ caseId, actor, type, payload });
     run.appended.push(stored);
     if (requeue) {
@@ -918,6 +1035,140 @@ export function createEngine({
     appendEvent(run, caseId, SYSTEM, 'evidence.request', payload, false);
   }
 
+  // A refused egress call (U17) is written without a requeue, as a request record is: a requeue would run the same refused step again in
+  // this run, and the refusal would repeat until the step budget stops the run.
+  function appendEgressRefused(run, caseId, payload) {
+    assertEvidence('evidence.egress_refused', payload);
+    appendEvent(run, caseId, SYSTEM, 'evidence.egress_refused', payload, false);
+  }
+
+  // A secret refusal (U17, decision B) is written with the raw append: no requeue, and no scan of its own payload. The case keeps one
+  // record for each path, pattern and source, so a repeat of the same refused write adds nothing.
+  function recordSecretRefusal(run, { caseId, path, pattern, source }) {
+    const seen = record.byCase(caseId).some(({ type, payload }) =>
+      type === 'evidence.secret_refused' && payload.path === path && payload.pattern === pattern && payload.source === source);
+    if (seen) return;
+    const payload = { path, pattern, source };
+    assertEvidence('evidence.secret_refused', payload);
+    storeEvent(run, caseId, SYSTEM, 'evidence.secret_refused', payload, false);
+  }
+
+  // A write that holds a secret value blocks the case whose step or submit it was (U17, decision B): that case gets the blocked result with the
+  // reason secret_in_payload. The refusal is recorded on the case that holds the refused write, which may be another case (a task.created
+  // is written on its child). The events written before the refusal stay in the record.
+  // The case is also taken off the queue (U17, review finding): an earlier write of the same step may have queued it, and a queued case would
+  // run its step again, replacing this outcome. The case is then not run again in this run. The case that holds the refused write, when it is
+  // not the step's case, gets the same block and is taken off the queue, so its refused write is not retried on a later pass.
+  function blockBySecret(run, caseId, err) {
+    run.outcomes.set(caseId, blocked(caseId, SECRET_REASON));
+    run.queue = run.queue.filter((id) => id !== caseId);
+    run.queued.delete(caseId);
+    if (err.caseId !== caseId) {
+      run.outcomes.set(err.caseId, blocked(err.caseId, SECRET_REASON));
+      run.queue = run.queue.filter((id) => id !== err.caseId);
+      run.queued.delete(err.caseId);
+    }
+    recordSecretRefusal(run, { caseId: err.caseId, path: err.path, pattern: err.pattern, source: err.source });
+  }
+
+  // Runs one write of the case. A SecretRefusal from it blocks the case and returns false. Any other error is thrown, as before.
+  function writeOrBlock(run, caseId, write) {
+    try {
+      write();
+      return true;
+    } catch (err) {
+      if (!(err instanceof SecretRefusal)) throw err;
+      blockBySecret(run, caseId, err);
+      return false;
+    }
+  }
+
+  // The results the gate gives in place of a reply. A reply is never one of these objects, so the call sites test with isGateBlock.
+  const gateBlocks = new WeakSet();
+  const gateBlock = (reason, refused) => {
+    const result = refused ? { blocked: reason, refused: true } : { blocked: reason };
+    gateBlocks.add(result);
+    return result;
+  };
+  const isGateBlock = (result) => gateBlocks.has(result);
+
+  // The egress gate of one model role (U17; spec 10.7 bullet 5). It is shared by gatedCall and by the gauge pre-flight of fillSlot, so the rule
+  // is written once. Returns null when the call may go. A refused call writes its evidence.egress_refused into run and returns the blocked
+  // result (isGateBlock). Decision B: a refusal that the case already has with the same role and reason is not written again, for every caller.
+  function egressGate(run, caseId, role, classes) {
+    const verdict = checkEgress({
+      role,
+      modelKind: egressConfig?.modelKinds[role] ?? 'cloud',
+      classes,
+      setting: egressConfig?.setting,
+    });
+    if (verdict.ok) return null;
+    const seen = record.byCase(caseId).some(({ type, payload }) =>
+      type === 'evidence.egress_refused' && payload.role === role && payload.reason === verdict.reason);
+    if (!seen) appendEgressRefused(run, caseId, { role, reason: verdict.reason, classes: [...classes] });
+    return gateBlock(verdict.reason, true);
+  }
+
+  // Every call to a model role goes through here (U17; spec 10.7 bullet 5). The gate reads the role's kind (local or cloud) and the
+  // setting, and checks the content classes the call sends. A refused call is not made: its refusal is written, and a blocked result
+  // comes back. An allowed call is made, and its reply is stripped of reasoning keys (U17 decision P1) before anything reads it. A
+  // role with no kind is cloud, and with no setting a cloud call is refused as having no egress context.
+  function gatedCall(run, caseId, role, method, arg, classes) {
+    const refusal = egressGate(run, caseId, role, classes);
+    if (refusal !== null) return refusal;
+    const reply = callPort(ports, role, method, arg);
+    if (role === 'code' && method === 'next') return codeNextReply(reply);
+    return strippedReply(reply);
+  }
+
+  // A reply that cannot be stripped is neither written nor blocked (U17). The stand-in is passed on as the reply, so the malformed-reply
+  // path of each caller handles it. Its toJSON throws, so boundedRawOf keeps the fixed marker. Its only readable field is the model name,
+  // when that is a string. The original reply is never returned, so no field reader sees its reasoning.
+  function unreadableReply(reply) {
+    let model;
+    try {
+      const named = reply?.model;
+      if (typeof named === 'string') model = named;
+    } catch {
+      // The model name stays undefined when it cannot be read.
+    }
+    return Object.freeze({ model, toJSON() { throw new TypeError('reply cannot be serialised'); } });
+  }
+
+  function strippedReply(reply) {
+    try {
+      return stripReasoning(reply);
+    } catch {
+      return unreadableReply(reply);
+    }
+  }
+
+  // The reply of code.next (U16 guard; U17 decision P1). The checks run before the strip, on the reply the port gave: a reply that is not a
+  // plain object is refused, and so is a call whose arguments cannot be copied. Both throw before any call runs. The arguments of a call are
+  // not stripped and not normalised: the one copy made here (structuredClone) is what the scope check and the tool both read, so a key
+  // named as reasoning inside them is kept, and a Date stays a Date.
+  function codeNextReply(raw) {
+    if (!isPlainObject(raw)) throw new TypeError('code port next must return { call } or { done: true, evidence }');
+    const { call, ...envelope } = raw;
+    if (!isPlainObject(call)) return strippedReply(raw);
+    const { arguments: args, ...callWithoutArguments } = call;
+    // One copy of the arguments is read here, and both the check and the result use it, so a getter is read once.
+    let argsCopy;
+    try {
+      argsCopy = structuredClone(args);
+    } catch {
+      throw new TypeError('code port next reply must be copyable data');
+    }
+    try {
+      return {
+        ...stripReasoning(envelope),
+        call: { ...stripReasoning(callWithoutArguments), arguments: argsCopy },
+      };
+    } catch {
+      return unreadableReply(raw);
+    }
+  }
+
   const stopIfRefused = (caseId, result) => (result.ok ? null : blocked(caseId, result.reason));
 
   // The model check (U11a; spec 10.2 bullet 11). Both model ids must be non-empty and differ. A reply is from the triage model only when
@@ -934,7 +1185,8 @@ export function createEngine({
   // has no model name, is recorded with ok false and blocks the case. An unconfigured triage port or model makes no call and no record.
   function chooseByTriage(run, caseId, candidates) {
     if (!tieConfigured()) return { blocked: TRIAGE_NOT_CONFIGURED };
-    const answer = callPort(ports, 'triage', 'choose', { caseId, candidates });
+    const answer = gatedCall(run, caseId, 'triage', 'choose', { caseId, candidates }, ['case']);
+    if (isGateBlock(answer)) return { blocked: answer.blocked };
     const offered = candidates.map(shape);
     if (!fromTriageModel(answer)) {
       appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
@@ -1051,17 +1303,19 @@ export function createEngine({
   // No or Not sure. The gauge gets a copy of the answer, so the answer that is written is the one the code criteria
   // examined. An unreadable reply records its model_call with ok false, then throws TypeError. A reply from another model
   // throws with no model_call: that call goes unrecorded (decision 3 of U7; spec 10.2 bullet 12 is not met for it).
+  // U17: a call that the egress gate refuses returns its blocked result (isGateBlock) in place of the null or the verdict.
   function judgeGauge(run, caseId, slot, gaugeCriteria, body) {
     const strings = answerStringsOf(body);
     for (const criterion of gaugeCriteria) {
       const misuse = gaugeProblem(criterion);
       if (misuse !== null) throw new TypeError(misuse);
-      const reply = callPort(ports, 'gauge', 'judge', {
+      const reply = gatedCall(run, caseId, 'gauge', 'judge', {
         caseId,
         criterion: { id: criterion.id, version: criterion.version, question: criterion.question },
         slot,
         answer: structuredClone(body),
-      });
+      }, GAUGE_CLASSES);
+      if (isGateBlock(reply)) return reply;
       if (reply === null || typeof reply !== 'object' || reply.model !== ports.models.gauge) {
         throw new TypeError('gauge port must return { model, verdict } with the configured gauge model');
       }
@@ -1149,6 +1403,28 @@ export function createEngine({
       });
       return requestId;
     };
+    // A tool result that holds a secret value is not kept (U17, decision P3; spec 10.7 bullet 6). The request is recorded as refused, with no
+    // result, and the case is not blocked: the refusal goes back to the fill, as any refused request does. A request record ends at a refusing
+    // gate, so the refusal replaces the pass of gate 5 as its last gate. Decision A: the result is copied once, and that copy is scanned,
+    // written and returned, so a getter in the result is read once.
+    const keepResult = (result) => {
+      const refuse = (path, pattern) => {
+        recordSecretRefusal(run, { caseId, path, pattern, source: 'evidence.request' });
+        gates[gates.length - 1] = { gate: 5, result: 'refuse', detail: 'the tool result holds a secret value, so it is not kept' };
+        writeRecord('refused', {});
+        return { status: 'refused', reason: SECRET_REASON, used, limit };
+      };
+      let plain;
+      try {
+        plain = toPlainData(result);
+      } catch {
+        return refuse('$', 'unreadable');
+      }
+      const problem = checkNoSecrets(plain);
+      if (problem !== null) return refuse(problem.path, problem.pattern);
+      writeRecord('sent', { tool_result: plain });
+      return { status: 'sent', tool_result: plain };
+    };
     if (ran.outcome === 'refused') {
       writeRecord('refused', {});
       return { status: 'refused', reason: gates.at(-1).detail, used, limit };
@@ -1159,6 +1435,7 @@ export function createEngine({
     }
     if (!gaugeConfigured()) return { status: 'blocked', reason: 'gauge port not configured: ' + NECESSITY_CRITERION.id };
     const judged = judgeGauge(run, caseId, slot, [NECESSITY_CRITERION], necessityBody(envelope));
+    if (isGateBlock(judged)) return { status: 'blocked', reason: judged.blocked };
     if (judged !== null) {
       gates.push({ gate: 5, result: 'refuse', detail: `the unknown is not shown to be necessary (${judged.kind}): ${judged.values.reason}` });
       writeRecord('refused', {});
@@ -1174,15 +1451,12 @@ export function createEngine({
     // tool is on the allowlist. With no graph query the call is blocked with no record, as with the gauge port above.
     if (GRAPH_TOOLS.includes(envelope.tool)) {
       if (!graphConfigured()) return { status: 'blocked', reason: 'graph port not configured: the tool needs the code graph (U12)' };
-      const graphResult = checkedGraphResult(ports.graph.query(caseId, envelope.tool, structuredClone(envelope.arguments)));
-      writeRecord('sent', { tool_result: graphResult });
-      return { status: 'sent', tool_result: graphResult };
+      return keepResult(checkedGraphResult(ports.graph.query(caseId, envelope.tool, structuredClone(envelope.arguments))));
     }
     // The tool call. The port returns the result as data; the result is stored with the record, so a repeat is known (gate 4).
     const toolResult = callPort(ports, 'tool', 'call', { caseId, tool: envelope.tool, arguments: structuredClone(envelope.arguments) });
     if (toolResult === undefined) throw new TypeError('tool port must return a result');
-    writeRecord('sent', { tool_result: toolResult });
-    return { status: 'sent', tool_result: toolResult };
+    return keepResult(toolResult);
   }
 
   // Fills a slot from the propose role. Each reply is read against the slot contract first. A non-answer waits, with
@@ -1219,7 +1493,15 @@ export function createEngine({
         ...(context.length > 0 ? { context: [...context] } : {}),
       };
       const coach = refusalCoach ?? attemptCoach;
-      const reply = callPort(ports, 'propose', 'fill', coach === null ? args : { ...args, coach });
+      // U17 (decision B): a slot with gauge criteria sends content to the gauge too, so a gauge that the setting refuses blocks the slot here,
+      // before the propose call. The pre-flight uses the gate that gatedCall uses. judgeGauge keeps its own gate as the choke point.
+      if (gaugeCriteria.length > 0) {
+        const gaugeGate = egressGate(run, caseId, 'gauge', GAUGE_CLASSES);
+        if (gaugeGate !== null) return blocked(caseId, gaugeGate.blocked);
+      }
+      // U17 (decision A): the user class is sent only when the context holds user data (proposeClassesOf).
+      const reply = gatedCall(run, caseId, 'propose', 'fill', coach === null ? args : { ...args, coach }, proposeClassesOf(context));
+      if (isGateBlock(reply)) return blocked(caseId, reply.blocked);
       const read = readEnvelope(reply, slotDef, step.targets);
       if (!read.ok) throw new TypeError('propose reply refused: ' + read.problems.join('; '));
       const { envelope } = read;
@@ -1268,6 +1550,7 @@ export function createEngine({
           return blocked(caseId, 'gauge port not configured: ' + gaugeCriteria[0].id);
         }
         const judged = judgeGauge(run, caseId, step.slot, gaugeCriteria, envelope.body);
+        if (isGateBlock(judged)) return blocked(caseId, judged.blocked);
         if (judged === null) {
           appendSlotAttempt(run, caseId, { slot: step.slot, outcome: 'passed', coached: null, failed: [], answer: envelope.body });
           return writeAnswer(run, caseId, slotDef, step.slot, envelope.body);
@@ -1298,6 +1581,11 @@ export function createEngine({
     // attempt, so it writes nothing and counts no attempt. The port is not called.
     const areaProblem = workAreaProblem(workArea);
     if (areaProblem !== null) return blocked(caseId, `work area refused: ${areaProblem}`);
+    // U17 (Navigator decision): the egress gate runs before any record of the step. A refused code call writes its evidence.egress_refused
+    // only, once for each case, role and reason, and no evidence.attempt. The refusal is written without a requeue, so the case is not run
+    // again in this submit. The code port is not called.
+    const codeRefusal = egressGate(run, caseId, 'code', CODE_CLASSES);
+    if (codeRefusal !== null) return blocked(caseId, codeRefusal.blocked);
     const cap = state === 'Integrate' ? integrateMaxAttempts : codeWorkMaxAttempts;
     const since = view.evidence.filter(({ index }) => index > view.entryIndex).map(({ event }) => event);
     const attempts = since.filter((e) => e.type === 'evidence.attempt' && e.payload.state === state).length;
@@ -1309,7 +1597,9 @@ export function createEngine({
     appendEvidence(run, caseId, 'evidence.attempt', { step: step.target ?? 'work', state });
     // The per-call path runs only in Implement, where the scope applies (U16, Navigator Q7). Other states keep the single run() call.
     if (state === 'Implement' && typeof ports?.code?.next === 'function') return codeWorkByCall(run, caseId, step, state);
-    const result = callPort(ports, 'code', 'run', { caseId, step, workArea });
+    // The choke point (U17). The pre-check above has passed, so this call is refused only if the gate changes, and then the case is blocked.
+    const result = gatedCall(run, caseId, 'code', 'run', { caseId, step, workArea }, CODE_CLASSES);
+    if (isGateBlock(result)) return blocked(caseId, result.blocked);
     return finishCodeWork(run, caseId, step, state, result);
   }
 
@@ -1323,7 +1613,8 @@ export function createEngine({
     for (let turn = 0; turn < CODE_CALL_MAX_TURNS; turn += 1) {
       // The reply is copied once here. The check and the tool call then read the same copy, so a getter in the port's object cannot
       // show one value to the check and another to the tool (review finding 1).
-      const raw = callPort(ports, 'code', 'next', { caseId, step, workArea, last });
+      const raw = gatedCall(run, caseId, 'code', 'next', { caseId, step, workArea, last }, CODE_CLASSES);
+      if (isGateBlock(raw)) return blocked(caseId, raw.blocked);
       if (!isPlainObject(raw)) throw new TypeError('code port next must return { call } or { done: true, evidence }');
       let reply;
       try {
@@ -1384,37 +1675,63 @@ export function createEngine({
     throw new TypeError(`unexpected step action ${step.action}`);
   }
 
-  // Runs queued cases until the queue is empty. Returns null, or the reason the budget stopped the run.
+  // Runs queued cases until the queue is empty. Returns null, or the reason the budget stopped the run. A SecretRefusal from a step ends that
+  // case as blocked (U17, decision B), and the queue goes on. The events written before the refusal stay in the record.
   function advance(run) {
     while (run.queue.length > 0) {
       const caseId = run.queue.shift();
       run.queued.delete(caseId);
-      const { state, facts, lastEvent } = viewOf(snapshot(), caseId);
-      if (state.state === 'Closed') {
-        run.outcomes.set(caseId, { status: 'closed', caseId, reason: state.closure.reason });
+      let halted;
+      try {
+        halted = advanceCase(run, caseId);
+      } catch (err) {
+        if (!(err instanceof SecretRefusal)) throw err;
+        blockBySecret(run, caseId, err);
         continue;
       }
-      const sel = selectStep(legalStepsOf(state, lastEvent, facts));
-      if (sel.outcome === 'none') {
-        run.outcomes.set(caseId, blocked(caseId, blockReason(state, facts) ?? 'no legal step'));
-        continue;
-      }
-      const pick = sel.outcome === 'step' ? { step: sel.step } : chooseByTriage(run, caseId, sel.steps);
-      if (pick.blocked !== undefined) {
-        run.outcomes.set(caseId, blocked(caseId, pick.blocked));
-        continue;
-      }
-      const step = pick.step;
-      if (step.action === 'ask_user' || step.action === 'ask_approval') {
-        run.outcomes.set(caseId, { status: 'waiting', caseId, step });
-        continue;
-      }
-      if (run.steps >= STEP_BUDGET) return `step budget of ${STEP_BUDGET} steps used`;
-      run.steps += 1;
-      const outcome = execute(run, caseId, step);
-      if (outcome !== null) run.outcomes.set(caseId, outcome);
+      if (halted !== null) return halted;
     }
     return null;
+  }
+
+  // One step of one queued case. Returns the reason the budget stopped the run, or null.
+  function advanceCase(run, caseId) {
+    const { state, facts, lastEvent } = viewOf(snapshot(), caseId);
+    if (state.state === 'Closed') {
+      run.outcomes.set(caseId, { status: 'closed', caseId, reason: state.closure.reason });
+      return null;
+    }
+    const sel = selectStep(legalStepsOf(state, lastEvent, facts));
+    if (sel.outcome === 'none') {
+      run.outcomes.set(caseId, blocked(caseId, blockReason(state, facts) ?? 'no legal step'));
+      return null;
+    }
+    const pick = sel.outcome === 'step' ? { step: sel.step } : chooseByTriage(run, caseId, sel.steps);
+    if (pick.blocked !== undefined) {
+      run.outcomes.set(caseId, blocked(caseId, pick.blocked));
+      return null;
+    }
+    const step = pick.step;
+    if (step.action === 'ask_user' || step.action === 'ask_approval') {
+      run.outcomes.set(caseId, { status: 'waiting', caseId, step });
+      return null;
+    }
+    if (run.steps >= STEP_BUDGET) return `step budget of ${STEP_BUDGET} steps used`;
+    run.steps += 1;
+    const outcome = execute(run, caseId, step);
+    if (outcome !== null) run.outcomes.set(caseId, outcome);
+    return null;
+  }
+
+  // One submit (U17, decision B): its own writes, then the queued steps. The command's own payload is copied and scanned before any write,
+  // including the closing write of supersedeInterpret, so a secret in it writes nothing else. The write gets the scanned copy. A secret blocks
+  // the case, and no step runs. Returns the submit result: its events and the outcome of its case.
+  function runWrites(run, caseId, source, payload, write) {
+    const written = writeOrBlock(run, caseId, () => write(scannedCopy(caseId, source, payload)));
+    if (!written) return { ok: true, events: run.appended, outcome: run.outcomes.get(caseId) };
+    const halted = advance(run);
+    const outcome = halted === null ? run.outcomes.get(caseId) : { status: 'stopped', reason: halted };
+    return { ok: true, events: run.appended, outcome };
   }
 
   // A structured command closes a waiting interpret question before its own event (U11; limit (r)). The closing record is a
@@ -1446,11 +1763,10 @@ export function createEngine({
     const answerPayload = { requestId: payload.requestId, key: asked.event.payload.key, answer: payload.answer };
     assertEvidence('evidence.answer', answerPayload);
     const run = newRun();
-    if (supersede) supersedeInterpret(run, caseId, view, command.type);
-    appendEvent(run, caseId, actor, 'evidence.answer', answerPayload);
-    const halted = advance(run);
-    const outcome = halted === null ? run.outcomes.get(caseId) : { status: 'stopped', reason: halted };
-    return { ok: true, events: run.appended, outcome };
+    return runWrites(run, caseId, 'evidence.answer', answerPayload, (plain) => {
+      if (supersede) supersedeInterpret(run, caseId, view, command.type);
+      appendEvent(run, caseId, actor, 'evidence.answer', plain);
+    });
   }
 
   // The Amend and Reject commands at Verify (U10a; spec 10.4 bullet 4, limit (i) in the header). Verify has no approval slot, so nothing
@@ -1463,11 +1779,10 @@ export function createEngine({
     const [written, writtenPayload] = type === AMEND ? ['evidence.amendment', { text: payload.text }] : ['evidence.rejection', {}];
     assertEvidence(written, writtenPayload);
     const run = newRun();
-    if (supersede) supersedeInterpret(run, caseId, view, type);
-    appendEvent(run, caseId, actor, written, writtenPayload);
-    const halted = advance(run);
-    const outcome = halted === null ? run.outcomes.get(caseId) : { status: 'stopped', reason: halted };
-    return { ok: true, events: run.appended, outcome };
+    return runWrites(run, caseId, written, writtenPayload, (plain) => {
+      if (supersede) supersedeInterpret(run, caseId, view, type);
+      appendEvent(run, caseId, actor, written, plain);
+    });
   }
 
   // The Amend and Reject commands (U10; spec 7.2, 10.4 bullet 4). Each answers the approval request of Define or Plan. Its record
@@ -1488,11 +1803,10 @@ export function createEngine({
       : ['evidence.rejection', { slot }];
     assertEvidence(written, writtenPayload);
     const run = newRun();
-    if (supersede) supersedeInterpret(run, caseId, view, type);
-    appendEvent(run, caseId, actor, written, writtenPayload);
-    const halted = advance(run);
-    const outcome = halted === null ? run.outcomes.get(caseId) : { status: 'stopped', reason: halted };
-    return { ok: true, events: run.appended, outcome };
+    return runWrites(run, caseId, written, writtenPayload, (plain) => {
+      if (supersede) supersedeInterpret(run, caseId, view, type);
+      appendEvent(run, caseId, actor, written, plain);
+    });
   }
 
   // The triage port is configured when it has the interpret method and both model ids. A missing part refuses, with no call.
@@ -1563,21 +1877,33 @@ export function createEngine({
     if (closed.length === 0) return { ok: false, reason: NO_ACTION_TEXT };
     if (!triageConfigured()) return { ok: false, reason: TRIAGE_NOT_CONFIGURED };
     const waiting = waitingRequestOf(view, 'interpret');
-    const reply = callPort(ports, 'triage', 'interpret', {
-      caseId, text, events: closed, question: waiting === null ? null : QUESTION_TEXT,
-    });
-    const read = fromTriageModel(reply) ? parseInterpretation(reply, closed) : { ok: false, reason: TRIAGE_FOREIGN_REPLY };
+    // The run is made first: a refused call writes its refusal into it (U17). It is not returned on a refusal, as no other refusal of this
+    // path returns events.
     const run = newRun();
+    // The free text is scanned before the gate and the triage call (U17). A secret in it makes no model call. One refusal is written, with
+    // the source user_text, and the text is not stored. Nothing is kept on the case, so a clean resubmit proceeds.
+    const textProblem = checkNoSecrets({ text });
+    if (textProblem !== null) {
+      recordSecretRefusal(run, { caseId, path: textProblem.path, pattern: textProblem.pattern, source: USER_TEXT_SOURCE });
+      return { ok: false, reason: SECRET_REASON };
+    }
+    const reply = gatedCall(run, caseId, 'triage', 'interpret', {
+      caseId, text, events: closed, question: waiting === null ? null : QUESTION_TEXT,
+    }, ['user', 'case']);
+    if (isGateBlock(reply)) return { ok: false, reason: reply.blocked };
+    const read = fromTriageModel(reply) ? parseInterpretation(reply, closed) : { ok: false, reason: TRIAGE_FOREIGN_REPLY };
     // Every triage call is recorded with its validation result (spec 10.2 bullet 12). The input is what the port received; the
     // text is stored inline, as for the gauge (owner item e). Dropped types are counted, not stored, so their length is not kept.
     // The record names the model that answered, so a foreign reply is recorded under its own model (review round 3, finding 1).
     const answeredBy = modelNameOf(reply, ports.models.gauge);
-    appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
+    // The input holds the user's text, so this write is the one that refuses a secret in free text (U17). The text is then never applied.
+    const written = writeOrBlock(run, caseId, () => appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
       model: answeredBy,
       input: { text, events: closed, question: waiting === null ? null : QUESTION_TEXT },
       output: read.ok ? { candidates: read.candidates, droppedCount: read.dropped.length } : boundedRawOf(reply),
       result: read.ok ? { ok: true, reason: null } : { ok: false, reason: read.reason },
-    }), false);
+    }), false));
+    if (!written) return { ok: true, events: run.appended, outcome: run.outcomes.get(caseId) };
     if (!read.ok) return askUser(run, caseId, view, waiting, 'malformed');
     const decision = decide(read.candidates);
     if (decision.kind === 'ask') return askUser(run, caseId, view, waiting, decision.reason);
@@ -1604,11 +1930,10 @@ export function createEngine({
       if (why !== null) return { ok: false, reason: why };
     }
     const run = newRun();
-    if (supersede) supersedeInterpret(run, caseId, view, type);
-    appendEvent(run, caseId, actor, type, payload);
-    const halted = advance(run);
-    const outcome = halted === null ? run.outcomes.get(caseId) : { status: 'stopped', reason: halted };
-    return { ok: true, events: run.appended, outcome };
+    return runWrites(run, caseId, type, payload, (plain) => {
+      if (supersede) supersedeInterpret(run, caseId, view, type);
+      appendEvent(run, caseId, actor, type, plain);
+    });
   }
 
   return Object.freeze({
