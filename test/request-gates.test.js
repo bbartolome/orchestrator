@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { ANSWER_MAX_LENGTH, evidenceProblem } from '../src/engine.js';
-import { canonicalJson, requestKey, runGates } from '../src/request-gates.js';
+import { READ_ONLY_TOOLS, canonicalJson, requestKey, runGates } from '../src/request-gates.js';
 import { NECESSITY_CRITERION, REQUEST_REFUSED_COACH, SLOT_DEFINITIONS } from '../src/slot-contracts.js';
 import { fillCoachText } from '../src/code-criteria.js';
 
@@ -248,12 +248,12 @@ describe('U9 request gates: the pure module (spec 9.6, 10.3 bullets 14 to 17; U9
     assert.equal(run(toolCall(), { view: refusedBefore }).outcome, 'proceed');
   });
 
-  it('gate 4: a waiting or refused request is never known; with no known result the graph gate is recorded as not built (U12)', () => {
+  it('gate 4: a waiting or refused request is never known; with no graph port the graph gate is recorded as not built (U12)', () => {
     const waitingBefore = caseFile(ev('evidence.request', { key: requestKey(question()), outcome: 'waiting' }));
     const out = run(question(), { view: waitingBefore });
     assert.equal(out.outcome, 'proceed');
     assert.deepEqual(out.gates.at(-1), {
-      gate: 4, result: 'not_built', detail: 'no known result in the case file; the code graph is not built (U12)',
+      gate: 4, result: 'not_built', detail: 'the code graph port is not configured',
     });
   });
 
@@ -263,6 +263,70 @@ describe('U9 request gates: the pure module (spec 9.6, 10.3 bullets 14 to 17; U9
       ev('evidence.slot_attempt', { slot: 'plan' }),
     );
     assert.equal(run(question(), { view: early }).known, 'earlier');
+  });
+
+  it('the read-only allowlist is exactly the six graph tools, frozen (spec 9.7, 10.3 bullet 17, 10.5 bullet 3; U12)', () => {
+    assert.equal(Object.isFrozen(READ_ONLY_TOOLS), true);
+    assert.deepEqual([...READ_ONLY_TOOLS], [
+      'graph_locate', 'graph_impact', 'graph_verify', 'graph_precedent', 'graph_constraint', 'graph_risk',
+    ]);
+  });
+
+  it('gate 4 graph half: with no graph query the gate is not_built for a tool request, and gate 5 is still to run (U12)', () => {
+    const out = run(toolCall());
+    assert.equal(out.outcome, 'proceed');
+    assert.deepEqual(out.gates.at(-1), { gate: 4, result: 'not_built', detail: 'the code graph port is not configured' });
+  });
+
+  it('gate 4 graph half: an answered result with items is known, and the result is the known value (spec 9.6 gate 4; U12)', () => {
+    const answer = { status: 'answered', query: 'graph_locate', items: ['x'], values: {}, provenance: {} };
+    const seen = [];
+    const out = run(toolCall(), { graphQuery: (req) => { seen.push(req); return answer; } });
+    assert.equal(out.outcome, 'known');
+    assert.equal(out.known, answer);
+    assert.deepEqual(out.gates.at(-1), { gate: 4, result: 'known', detail: 'the code graph answers this request' });
+    assert.deepEqual(seen, [toolCall()], 'the graph query gets the request');
+  });
+
+  it('gate 4 graph half: an answer with no items is a miss, so gate 5 runs and the outcome is proceed (U12)', () => {
+    const out = run(toolCall(), {
+      graphQuery: () => ({ status: 'answered', query: 'graph_locate', items: [], values: {}, provenance: {} }),
+    });
+    assert.equal(out.outcome, 'proceed');
+    assert.deepEqual(out.gates.at(-1), { gate: 4, result: 'pass', detail: 'the code graph has no answer for this request' });
+  });
+
+  it('gate 4 graph half: a typed not_built is a pass, and its reason is never echoed into the detail (spec 10.3 bullet 15; U12)', () => {
+    const reason = 'no graph row names this criterion';
+    const out = run(question(), {
+      graphQuery: () => ({ status: 'not_built', query: 'Precedent', reason }),
+    });
+    assert.equal(out.outcome, 'proceed');
+    assert.deepEqual(out.gates.at(-1), { gate: 4, result: 'pass', detail: 'the code graph has no answer for this request' });
+    assert.ok(!out.gates.at(-1).detail.includes(reason), 'the port reason is not in the detail');
+  });
+
+  it('gate 4 graph half: a case-file answer is known before the graph is asked, so the graph query is not called (spec 9.5)', () => {
+    let calls = 0;
+    const answered = caseFile(ev('evidence.answer', { requestId: 'r0', key: requestKey(question()), answer: 'The page is /about.' }));
+    const out = run(question(), { view: answered, graphQuery: () => { calls += 1; return { status: 'rejected', query: 'x', reason: 'y' }; } });
+    assert.equal(out.outcome, 'known');
+    assert.equal(calls, 0);
+  });
+
+  it('gate 4 graph tools: a stored sent result of a graph tool is never known; the live graph is asked (batch 4, option B; U12)', () => {
+    const graphCall = toolCall({ tool: 'graph_locate', arguments: { symbol: 'alpha' } });
+    const stored = caseFile(ev('evidence.request', {
+      key: requestKey(graphCall), outcome: 'sent', tool_result: { status: 'answered', items: [{ file: 'src/a.js', symbol: 'alpha' }] },
+    }));
+    const empty = { status: 'answered', query: 'graph_locate', items: [], values: {}, provenance: {} };
+    const out = runGates({ request: graphCall, slotDef, view: stored, used: 0, allowlist: READ_ONLY_TOOLS, graphQuery: () => empty });
+    assert.equal(out.outcome, 'proceed', 'a stored graph result does not make the repeat known');
+    assert.deepEqual(out.gates.at(-1), { gate: 4, result: 'pass', detail: 'the code graph has no answer for this request' });
+    const live = { status: 'answered', query: 'graph_locate', items: [{ file: 'src/b.js', symbol: 'alpha' }], values: {}, provenance: {} };
+    const hit = runGates({ request: graphCall, slotDef, view: stored, used: 0, allowlist: READ_ONLY_TOOLS, graphQuery: () => live });
+    assert.equal(hit.outcome, 'known');
+    assert.equal(hit.known, live, 'the known value is the live answer, not the stored one');
   });
 
   it('a stopped run gives only the gates it ran, and a proceed run gives gates 1 to 4 for gate 5 to follow', () => {

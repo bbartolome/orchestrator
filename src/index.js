@@ -2,3 +2,4 @@
 
 export const APP_NAME = 'orchestrator';
 export { createEngine } from './engine.js';
+export { createGraphPort, makeOverlay, integrateOverlay, GRAPH_QUERY_TOOLS } from './graph-query.js';
