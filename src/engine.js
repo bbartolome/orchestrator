@@ -19,13 +19,20 @@
 //     released again. U10 adds the guard.
 // (e) A slot with gauge criteria is blocked when ports.gauge or ports.models is absent (U7; no write, no coach, no
 //     attempt). The attempts of a slot are evidence.slot_attempt events, read from the record since the entry into the
-//     state (U8). A Not sure verdict counts as a failed verdict until U9 adds the user path. The request paths of U9
-//     is built for Tool request (gates, records, the budget stop; U9 commit 4). The Ask user path is not built yet (U9 commit 5).
+//     state (U8). A Not sure verdict counts as a failed verdict. The U9 request paths (Ask user and Tool request) run their gates,
+//     and their budgets stop the slot. A request that reaches gate 5 with no gauge port is blocked with no record (U9).
 //     Spec 10.2 bullet 11 is checked as configuration only:
 //     ports.models.propose is not compared with the model that answered a propose call, because a propose reply
 //     carries no model id. A reply from another gauge model throws with no model_call (see judgeGauge).
 // (f) The coach text of a failed attempt is not stored (U8). After a restart, the first propose call for the slot has no
 //     coach. The attempt count and the stop are durable: they are read from evidence.slot_attempt. A fix is a later unit.
+// (g) U9 request limits. The gate 4 search reads the case file only: the code graph is not built (U12), so every gate 4
+//     result has the graph half as not_built. The read-only tool allowlist is empty, so every tool request is refused at gate 1
+//     until U12. Gate 3 checks that the criterion belongs to the slot, not that it is open (per-criterion verdicts are not
+//     recorded). The results of a fill (known and sent tool results) are not persisted: after a restart they come back only when
+//     a request repeats and gate 4 finds it known. A question's "one question" check is a heuristic (one line, one question mark).
+//     Gate 5 uses judgeGauge with the fixed necessity criterion; a stored answer enters a propose call as data (spec 10.7).
+//     The Answer command's closed-case refusal is not tested: a closed case needs the approval path (U10).
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
@@ -51,6 +58,8 @@ const SYSTEM = Object.freeze({ kind: 'system' });
 const ROLE_PROPOSE = Object.freeze({ kind: 'role', role: 'propose' });
 const MERGE_FACTS = ['merged', 'mandatoryChecksPass', 'objectivesTested', 'inScope', 'policyTasksDone', 'handoffSent'];
 const TRANSITION_RE = /^(change|task)\./;
+// The one command type that is not a transition: the user's answer to a waiting question (U9).
+const ANSWER = 'answer';
 const EVIDENCE_RE = /^evidence\./;
 
 // True only for objects made by a literal, Object.create(null) or JSON.parse.
@@ -165,9 +174,28 @@ function requestProblem(p) {
 function answerProblem(p) {
   if (!nonEmpty(p.requestId)) return 'requestId must be a non-empty string';
   if (!nonEmpty(p.key)) return 'key must be a non-empty string';
-  if (typeof p.answer !== 'string' || p.answer.trim().length === 0) return 'answer must be a non-empty string';
-  if (p.answer.length > ANSWER_MAX_LENGTH) return `answer must be at most ${ANSWER_MAX_LENGTH} characters`;
+  return answerTextProblem(p.answer);
+}
+
+// The answer text alone: a non-empty string, at most ANSWER_MAX_LENGTH characters. Shared by the record and the command.
+function answerTextProblem(answer) {
+  if (typeof answer !== 'string' || answer.trim().length === 0) return 'answer must be a non-empty string';
+  if (answer.length > ANSWER_MAX_LENGTH) return `answer must be at most ${ANSWER_MAX_LENGTH} characters`;
   return null;
+}
+
+// The Answer command (U9; spec 9.5, 10.4). Only the user may write it, and its payload is closed: the request it answers and the
+// answer text. Code checks the shape and nothing else. Nothing parses the answer: free-text interpretation is U11's. The answer
+// is data, not an instruction: it reaches a propose call as a context entry (spec 10.7).
+function answerCommandProblem(command) {
+  const actorWhy = commandActorProblem(command.actor);
+  if (actorWhy !== null) return actorWhy;
+  if (command.actor.kind !== 'user') return 'an answer comes only from the user';
+  if (!nonEmpty(command.caseId)) return 'caseId must be a non-empty string';
+  if (!isPlainObject(command.payload)) return 'payload must be a plain object';
+  if (Object.keys(command.payload).sort().join(',') !== 'answer,requestId') return 'the answer payload is exactly requestId and answer';
+  if (!nonEmpty(command.payload.requestId)) return 'requestId must be a non-empty string';
+  return answerTextProblem(command.payload.answer);
 }
 
 // The evidence vocabulary (validated on write). The engine writes all of these with a system actor.
@@ -251,6 +279,7 @@ function commandProblem(command) {
   if (!isPlainObject(command)) return 'command must be an object';
   if (Object.hasOwn(command, 'text')) return 'free text is handled by U11';
   if (!nonEmpty(command.type)) return 'command type must be a non-empty string';
+  if (command.type === ANSWER) return answerCommandProblem(command);
   if (isEvidence(command.type)) return 'evidence events are written by the engine only';
   if (!isTransition(command.type)) return 'command type must be a change. or task. event';
   if (!nonEmpty(command.caseId)) return 'caseId must be a non-empty string';
@@ -972,9 +1001,32 @@ export function createEngine({
     return null;
   }
 
+  // The Answer command (U9; spec 9.5). It answers one waiting question of this case, named by requestId. The answer is written as
+  // evidence.answer with the key of that request and the answering actor, and the case is queued, so the slot is filled again with
+  // the answer in its context (answerContextOf). A question answers once. A closed case takes no answer.
+  function submitAnswer(command) {
+    const { caseId, actor, payload } = command;
+    const view = viewOf(snapshot(), caseId);
+    if (view.state.state === 'Closed') return { ok: false, reason: 'case is closed and must not open again' };
+    const asked = view.evidence.find(({ event }) => event.type === 'evidence.request' && event.payload.requestId === payload.requestId);
+    if (asked === undefined) return { ok: false, reason: 'no question of this case has this requestId' };
+    if (asked.event.payload.outcome !== 'waiting') return { ok: false, reason: 'only a waiting question takes an answer' };
+    if (view.evidence.some(({ event }) => event.type === 'evidence.answer' && event.payload.requestId === payload.requestId)) {
+      return { ok: false, reason: 'this question is already answered' };
+    }
+    const answerPayload = { requestId: payload.requestId, key: asked.event.payload.key, answer: payload.answer };
+    assertEvidence('evidence.answer', answerPayload);
+    const run = newRun();
+    appendEvent(run, caseId, actor, 'evidence.answer', answerPayload);
+    const halted = advance(run);
+    const outcome = halted === null ? run.outcomes.get(caseId) : { status: 'stopped', reason: halted };
+    return { ok: true, events: run.appended, outcome };
+  }
+
   function submit(command) {
     const refusal = commandProblem(command);
     if (refusal !== null) return { ok: false, reason: refusal };
+    if (command.type === ANSWER) return submitAnswer(command);
     const { caseId, type, payload, actor } = command;
     const snap = snapshot();
     const view = viewOf(snap, caseId, kindOf(type));
