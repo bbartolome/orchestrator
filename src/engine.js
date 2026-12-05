@@ -126,7 +126,7 @@
 //          with no call is refused with TypeError.
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { CLOSURE_REASON, applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
+import { CLOSURE_REASON, applyEvent, blockJustification as blockJustificationOf, blockReason, checkEvent, foldCase } from './case-state.js';
 import { legalSteps, selectStep } from './legal-steps.js';
 import { NECESSITY_CRITERION, NOT_SURE_COACH, REQUEST_REFUSED_COACH, getSlotDefinitions, readEnvelope } from './slot-contracts.js';
 import { GRAPH_TOOLS, READ_ONLY_TOOLS, requestKey, runGates } from './request-gates.js';
@@ -136,6 +136,18 @@ import { NO_ACTION_TEXT, QUESTION_TEXT, REASON_TEXT, closedEventsFor, decide, pa
 import { WORK_AREA, checkToolCall, scopeFiles, workAreaProblem } from './scope.js';
 import { CONTENT_CLASSES, MODEL_ROLES, checkEgress, checkNoSecrets, stripReasoning, toPlainData } from './data-control.js';
 import { SETTINGS_EVENT, createEgressStore, settingsEventProblem } from './egress-store.js';
+import {
+  SESSION_ATTACHED,
+  SESSION_DETACHED,
+  bindingOf,
+  changesSince,
+  detachBoundary,
+  isSessionCaseId,
+  sessionCaseId,
+  sessionEventProblem,
+  sessionIdProblem,
+  summaryOf,
+} from './sessions.js';
 import { checkNames, isSettingsCaseId, repositoryIdProblem, settingsCaseId, validateSetting } from './profiles.js';
 
 // The limit on code work in Integrate, counted from each entry into Integrate. A placeholder; U8 keeps it.
@@ -572,6 +584,7 @@ function approvalCommandProblem(command) {
 function commandProblem(command) {
   if (!isPlainObject(command)) return 'command must be an object';
   if (isSettingsCaseId(command.caseId)) return 'a settings case takes no command (U19)';
+  if (isSessionCaseId(command.caseId)) return 'a session stream takes no command (U20)';
   if (Object.hasOwn(command, 'text')) return 'free text goes through submitText (U11), never through submit';
   if (!nonEmpty(command.type)) return 'command type must be a non-empty string';
   if (command.type === ANSWER) return answerCommandProblem(command);
@@ -588,6 +601,7 @@ function commandProblem(command) {
 function textCommandProblem(command) {
   if (!isPlainObject(command)) return 'command must be an object';
   if (isSettingsCaseId(command.caseId)) return 'a settings case takes no command (U19)';
+  if (isSessionCaseId(command.caseId)) return 'a session stream takes no command (U20)';
   if (Object.keys(command).sort().join(',') !== 'actor,caseId,text') return 'the free text command is exactly caseId, actor and text';
   const actorWhy = commandActorProblem(command.actor);
   if (actorWhy !== null) return actorWhy;
@@ -782,6 +796,14 @@ export class SettingsCaseError extends Error {
   constructor(caseId) {
     super(`${caseId} is a settings case, not a case: it has no state, no steps and cannot be resumed`);
     this.name = 'SettingsCaseError';
+  }
+}
+
+// The error of a session stream used as a case (U20): a session stream has no state, no facts, no steps and no resume.
+export class SessionCaseError extends Error {
+  constructor(caseId) {
+    super(`${caseId} is a session stream, not a case: it has no state, no facts, no steps and cannot be resumed`);
+    this.name = 'SessionCaseError';
   }
 }
 
@@ -1053,8 +1075,9 @@ export function createEngine({
     return plain;
   }
 
-  // The one call to the record's append (spec 12.2). Its callers are appendEvent, after the checks, and recordSecretRefusal, which writes
-  // the refusal without the check (U17). Nothing else writes to the record.
+  // The one call to the record's append (spec 12.2). Its callers are appendEvent, after the checks; recordSecretRefusal, which writes the
+  // refusal without the check (U17); setRepositorySetting, after its checks (U19); and attachSession and detachSession, after their checks
+  // (U20). Nothing else in src writes to the record.
   function storeEvent(run, caseId, actor, type, payload, requeue) {
     const stored = record.append({ caseId, actor, type, payload });
     run.appended.push(stored);
@@ -2134,6 +2157,7 @@ export function createEngine({
   // and the attempt counts are those of a first call, and the gate decides again. It writes no event of its own.
   function resume(caseId) {
     if (isSettingsCaseId(caseId)) throw new SettingsCaseError(caseId);
+    if (isSessionCaseId(caseId)) throw new SessionCaseError(caseId);
     const snap = snapshot();
     const entries = snap.byCase.get(caseId) ?? [];
     if (entries.length === 0) return { ok: false, reason: 'unknown case' };
@@ -2151,22 +2175,130 @@ export function createEngine({
     return { ok: true, events: run.appended, outcome };
   }
 
-  // A settings case is not a case (U19, parent condition 5): its state, facts and steps are refused with the named error.
+  // ---- Sessions (U20; spec 7.6 and 10.8; the vocabulary and the folds are in src/sessions.js) ----
+  // A session's events are in its own stream, session:<sessionId>. Each command is checked before its one write (storeEvent, no requeue), so a
+  // refused command writes nothing. Attach and detach change no change case: its events and its state are not touched, and no rule runs.
+
+  const sessionEventsOf = (snap, streamId) => (snap.byCase.get(streamId) ?? []).map(({ event }) => event);
+
+  // The ids of the open child cases of a change case, sorted. The block justification names them, so they are read from the events and never
+  // made up from the count.
+  function openChildIdsOf(snap, caseId) {
+    return childViews(snap, caseId).filter((c) => c.state.state !== 'Closed').map((c) => c.caseId).sort();
+  }
+
+  // What an attach returns (spec 7.6; 10.8 bullet 2): the summary, the justification of a block, the changes since the last session and the next
+  // step. The next step is the one the rules select now. Nothing is run: attach is a read of the rules (Navigator ruling, attach option A).
+  function attachView(snap, caseId) {
+    const view = viewOf(snap, caseId);
+    const children = childViews(snap, caseId).map((c) => ({ caseId: c.caseId, state: c.state.state }));
+    const sel = selectStep(legalStepsOf(view.state, view.lastEvent, view.facts));
+    const nextStep = sel.outcome === 'step' ? { outcome: 'step', step: sel.step }
+      : sel.outcome === 'tie' ? { outcome: 'tie', steps: sel.steps } : { outcome: 'none' };
+    const justification = blockJustificationOf(view.state, view.facts, openChildIdsOf(snap, caseId));
+    const boundary = detachBoundary(snap.all.map((event, index) => ({ event, index })), caseId);
+    return {
+      summary: { ...summaryOf(view, children), justification },
+      changes: changesSince(snap.byCase.get(caseId) ?? [], boundary),
+      nextStep,
+    };
+  }
+
+  // The attach command (U20; spec 10.8 bullet 1). Its keys are exactly actor, caseId and sessionId. It is refused, with nothing written, when the
+  // sessionId is not valid, the caseId is not a change case of this record, or the session is attached to another change case (detach it first).
+  // Attaching to the case it is already attached to writes nothing and returns the same view (idempotent).
+  function attachSession(command) {
+    if (!isPlainObject(command)) return { ok: false, reason: 'command must be an object' };
+    if (Object.keys(command).sort().join(',') !== 'actor,caseId,sessionId') {
+      return { ok: false, reason: 'the attach command is exactly sessionId, caseId and actor' };
+    }
+    const idWhy = sessionIdProblem(command.sessionId);
+    if (idWhy !== null) return { ok: false, reason: idWhy };
+    if (!nonEmpty(command.caseId)) return { ok: false, reason: 'caseId must be a non-empty string' };
+    if (isSettingsCaseId(command.caseId) || isSessionCaseId(command.caseId)) {
+      return { ok: false, reason: 'a session attaches to a change case only' };
+    }
+    const snap = snapshot();
+    const { state } = viewOf(snap, command.caseId);
+    if (state.state === 'None') return { ok: false, reason: 'unknown case' };
+    if (state.kind !== 'change') return { ok: false, reason: 'a session attaches to a change case only' };
+    const streamId = sessionCaseId(command.sessionId);
+    // Every attach is checked, the idempotent one too: the actor and the payload are the same rules whether or not a write follows.
+    const payload = { sessionId: command.sessionId, caseId: command.caseId };
+    const why = sessionEventProblem({ caseId: streamId, type: SESSION_ATTACHED, actor: command.actor, payload });
+    if (why !== null) return { ok: false, reason: why };
+    const bound = bindingOf(sessionEventsOf(snap, streamId));
+    if (bound !== null && bound !== command.caseId) {
+      return { ok: false, reason: 'the session is attached to another change case; detach it first' };
+    }
+    const run = newRun();
+    if (bound === null) storeEvent(run, streamId, command.actor, SESSION_ATTACHED, payload, false);
+    return { ok: true, events: run.appended, ...attachView(snapshot(), command.caseId) };
+  }
+
+  // The detach command (U20; Navigator ruling, detach option A). Its keys are exactly actor, caseId and sessionId. It is refused when the session
+  // has no binding or is attached to another case. It writes one session.detached on the session's stream and touches no case stream.
+  function detachSession(command) {
+    if (!isPlainObject(command)) return { ok: false, reason: 'command must be an object' };
+    if (Object.keys(command).sort().join(',') !== 'actor,caseId,sessionId') {
+      return { ok: false, reason: 'the detach command is exactly sessionId, caseId and actor' };
+    }
+    const idWhy = sessionIdProblem(command.sessionId);
+    if (idWhy !== null) return { ok: false, reason: idWhy };
+    if (!nonEmpty(command.caseId)) return { ok: false, reason: 'caseId must be a non-empty string' };
+    const streamId = sessionCaseId(command.sessionId);
+    const bound = bindingOf(sessionEventsOf(snapshot(), streamId));
+    if (bound === null) return { ok: false, reason: 'the session is not attached to a case' };
+    if (bound !== command.caseId) return { ok: false, reason: 'the session is attached to another case' };
+    const payload = { sessionId: command.sessionId, caseId: command.caseId };
+    const why = sessionEventProblem({ caseId: streamId, type: SESSION_DETACHED, actor: command.actor, payload });
+    if (why !== null) return { ok: false, reason: why };
+    const run = newRun();
+    storeEvent(run, streamId, command.actor, SESSION_DETACHED, payload, false);
+    return { ok: true, events: run.appended };
+  }
+
+  // The read-only query of the case a session is attached to (U20). It writes nothing. Null when the session has no binding.
+  function sessionCase(sessionId) {
+    const why = sessionIdProblem(sessionId);
+    if (why !== null) throw new TypeError(why);
+    return bindingOf(sessionEventsOf(snapshot(), sessionCaseId(sessionId)));
+  }
+
+  // The read-only query of why a case is blocked (U20; spec 10.8 bullet 3). It reads the record and writes nothing. It is null when the case is not
+  // blocked, is closed or is unknown. The blocked outcome of a step is unchanged (Navigator ruling and parent condition 6).
+  function blockJustification(caseId) {
+    if (isSettingsCaseId(caseId)) throw new SettingsCaseError(caseId);
+    if (isSessionCaseId(caseId)) throw new SessionCaseError(caseId);
+    const snap = snapshot();
+    const view = viewOf(snap, caseId);
+    return blockJustificationOf(view.state, view.facts, openChildIdsOf(snap, caseId));
+  }
+
+  // A settings case is not a case (U19, parent condition 5): its state, facts and steps are refused with the named error. A session stream is
+  // not a case either (U20): it has no state, no facts, no steps and no resume.
   return Object.freeze({
     submit,
     submitText,
     setRepositorySetting,
     resume,
+    attachSession,
+    detachSession,
+    sessionCase,
+    blockJustification,
     state: (caseId) => {
       if (isSettingsCaseId(caseId)) throw new SettingsCaseError(caseId);
+      if (isSessionCaseId(caseId)) throw new SessionCaseError(caseId);
       return viewOf(snapshot(), caseId).state;
     },
     facts: (caseId) => {
       if (isSettingsCaseId(caseId)) throw new SettingsCaseError(caseId);
+      if (isSessionCaseId(caseId)) throw new SessionCaseError(caseId);
       return viewOf(snapshot(), caseId).facts;
     },
     steps: (caseId) => {
       if (isSettingsCaseId(caseId)) throw new SettingsCaseError(caseId);
+      if (isSessionCaseId(caseId)) throw new SessionCaseError(caseId);
       const view = viewOf(snapshot(), caseId);
       return legalStepsOf(view.state, view.lastEvent, view.facts);
     },
