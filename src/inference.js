@@ -8,10 +8,12 @@
 // (4) overlay, evidence and caseState are validated and not read by any axiom in U13.
 // (5) The ontology version is returned in the justification text; no event records it (spec 10.6 bullet 2 is NOT MET in U13).
 // (6) Axiom DifferentIndividuals has no individuals declared in U13.
+// (7) candidates() returns HighImpactFile members only; target is validated and not used (no TargetPackage facts).
 
 import { ONTOLOGY, validateOntology } from './ontology.js';
 import { normalizePath } from './indexer.js';
 
+const FILE_PREFIX = 'file:';
 const isAbsent = (v) => v === undefined || v === null;
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -127,4 +129,22 @@ export function createOntologyPort({ ontology = ONTOLOGY, sliceFor }) {
         .join('; ');
     },
   });
+}
+
+// The candidates of a plan slot (spec 8.6, "find the candidates"): the members of the candidate classes that U13 evaluates, each
+// with its justification. In U13 that is HighImpactFile only (LIMIT 7). target is validated and not used: no TargetPackage facts exist.
+// Pure. Returns a frozen list of { id, class, justification }, sorted by id; the id is the repo-relative path of the file.
+export function candidates({ facts, evidence, overlay, caseState, ontology = ONTOLOGY, target }) {
+  if (target !== undefined && target !== null && (typeof target !== 'string' || target.trim() === '')) {
+    throw new TypeError('target is a non-empty string when given');
+  }
+  const items = infer({ facts, evidence, overlay, caseState, ontology })
+    .filter((item) => item.p === 'isA' && item.o === 'HighImpactFile')
+    .map((item) => {
+      // The id is the path after 'file:'. The indexer writes every File subject with that prefix (indexer.js fileNode); a subject
+      // without it would give a wrong id, so it is refused here rather than returned.
+      if (!item.s.startsWith(FILE_PREFIX)) throw new TypeError(`a File subject has no '${FILE_PREFIX}' prefix: ${item.s}`);
+      return Object.freeze({ id: item.s.slice(FILE_PREFIX.length), class: item.o, justification: item.justification });
+    });
+  return Object.freeze(items);
 }

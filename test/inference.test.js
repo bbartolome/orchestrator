@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeGraph } from '../src/code-graph.js';
 import { makeOverlay } from '../src/graph-query.js';
-import { createOntologyPort, infer } from '../src/inference.js';
+import { candidates, createOntologyPort, infer } from '../src/inference.js';
 import { ONTOLOGY, ONTOLOGY_VERSION } from '../src/ontology.js';
 
 // U13 inference (spec 8.1, 8.3, 8.6, 10.6). Fixtures only: graphs are built with makeGraph; no I/O, no clock, no model call.
@@ -302,5 +302,69 @@ describe('createOntologyPort: the consistency check (U13; spec 8.2 row 5, 8.6, 1
     const ontology = { ...ONTOLOGY, axioms: ONTOLOGY.axioms.slice(1) };
     const port = createOntologyPort({ ontology, sliceFor: () => sliceWith(SCOPE) });
     assert.equal(port.check(body(['src/secret.js']), 'a'), null);
+  });
+});
+
+describe('candidates: the members of the evaluated candidate classes (U13 PR B; spec 8.6 find the candidates)', () => {
+  const plain = (path, n) => ({ id: path, class: 'HighImpactFile', justification: justificationOf(`file:${path}`, n) });
+
+  it('fanIn 41 gives one candidate, with the file path as id, the class and the justification', () => {
+    assert.deepStrictEqual(candidates({ facts: facts(fileTriples('src/a.js', 41)) }), [plain('src/a.js', 41)]);
+  });
+
+  it('fanIn 40, fanIn 0 and no facts give no candidates', () => {
+    assert.deepStrictEqual(candidates({ facts: facts(fileTriples('src/a.js', 40)) }), []);
+    assert.deepStrictEqual(candidates({ facts: facts(fileTriples('src/b.js', 0)) }), []);
+    assert.deepStrictEqual(candidates({ facts: facts([]) }), []);
+  });
+
+  it('the candidates are sorted by id, and the result and its items are frozen', () => {
+    const triples = [...fileTriples('src/c.js', 60), ...fileTriples('src/a.js', 41), ...fileTriples('src/b.js', 7)];
+    const result = candidates({ facts: facts(triples) });
+    assert.deepStrictEqual(result.map((c) => c.id), ['src/a.js', 'src/c.js']);
+    assert.ok(Object.isFrozen(result));
+    assert.ok(result.every((c) => Object.isFrozen(c)));
+  });
+
+  it('the same triples in reverse order give the same candidates', () => {
+    const triples = [...fileTriples('src/a.js', 41), ...fileTriples('src/c.js', 60)];
+    assert.deepStrictEqual(candidates({ facts: facts(triples) }), candidates({ facts: facts([...triples].reverse()) }));
+  });
+
+  it('target is optional: a non-empty string or null leaves the result unchanged; an empty string or a number throws TypeError', () => {
+    const f = facts(fileTriples('src/a.js', 41));
+    const base = candidates({ facts: f });
+    assert.deepStrictEqual(candidates({ facts: f, target: 'refund package' }), base);
+    assert.deepStrictEqual(candidates({ facts: f, target: null }), base);
+    assert.throws(() => candidates({ facts: f, target: '' }), TypeError);
+    assert.throws(() => candidates({ facts: f, target: 7 }), TypeError);
+  });
+
+  it('a hint graph as facts is refused, as in infer', () => {
+    const hint = makeGraph({ name: 'hint', kind: 'hint', source: SOURCE, triples: fileTriples('src/a.js', 41) });
+    assert.throws(() => candidates({ facts: hint }), TypeError);
+  });
+});
+
+describe('candidates: only the HighImpactFile class is returned, and the id guard (U13 PR B)', () => {
+  it('a second evaluated class is not a candidate: only HighImpactFile members are returned', () => {
+    const LARGE = {
+      type: 'EquivalentClasses',
+      class: 'LargeFile',
+      expression: { type: 'ObjectIntersectionOf', operands: ['File', { type: 'DataSomeValuesFrom', property: 'fanIn', facet: { minExclusive: 5 } }] },
+    };
+    const ontology = { ...ONTOLOGY, classes: [...ONTOLOGY.classes, 'LargeFile'], axioms: [...ONTOLOGY.axioms, LARGE] };
+    const inferred = infer({ facts: facts(fileTriples('src/a.js', 41)), ontology });
+    assert.ok(inferred.some((item) => item.o === 'LargeFile'));
+    assert.deepStrictEqual(candidates({ facts: facts(fileTriples('src/a.js', 41)), ontology }).map((c) => c.class), ['HighImpactFile']);
+  });
+
+  it('a whitespace-only target throws TypeError', () => {
+    assert.throws(() => candidates({ facts: facts(fileTriples('src/a.js', 41)), target: '   ' }), TypeError);
+  });
+
+  it('a File subject without the file: prefix throws TypeError rather than giving a wrong id', () => {
+    const bare = facts([{ s: 'src/a.js', p: 'isA', o: 'File' }, { s: 'src/a.js', p: 'fanIn', o: 41 }]);
+    assert.throws(() => candidates({ facts: bare }), TypeError);
   });
 });
