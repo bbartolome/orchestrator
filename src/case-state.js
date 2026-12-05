@@ -307,3 +307,22 @@ export function blockReason(state, facts = {}) {
   if (openChildren > 0) return `open task case: ${openChildren} child case(s) open`;
   return null;
 }
+
+// The rule that a block of a change case comes from (spec 5.1: the change case is blocked while a task case is open; spec 10.1: a parent
+// case does not close while a child is open). It is the last statement of every justification that is not null.
+export const CHILD_CLOSING_STATEMENT = 'a change case closes only when its open child case count is zero';
+
+// The justification of the block of a change case (U20; spec 3 and spec 10.8 bullet 3): the smallest set of statements that causes the
+// block, as an array of strings, or null. It is null exactly when blockReason is null. openChildIds are the ids of the open child cases,
+// read by the engine from the events. The count alone never makes up ids. The result is never an empty set: an unknown count is a block
+// with its own statement. Pure: no I/O, no clock, no model call. blockReason and its text are unchanged.
+export function blockJustification(state, facts = {}, openChildIds = []) {
+  if (state.kind !== 'change' || state.state === 'Closed') return null;
+  const { openChildren } = factsOf(facts);
+  if (!isCount(openChildren)) return ['open-child count not known', CHILD_CLOSING_STATEMENT];
+  if (openChildren === 0) return null;
+  if (!Array.isArray(openChildIds) || openChildIds.length !== openChildren) {
+    return ['open child case ids not known', CHILD_CLOSING_STATEMENT];
+  }
+  return [...openChildIds].sort().map((id) => `open child case: ${id}`).concat(CHILD_CLOSING_STATEMENT);
+}
