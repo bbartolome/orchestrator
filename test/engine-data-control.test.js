@@ -775,8 +775,10 @@ describe('U17 a secret refused after a requeuing write of the same step ends the
     assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'k1', reason: 'secret_in_payload' });
     assert.equal(w.calls.run, 1, 'the code port runs once');
     assert.equal(eventsOf(w.record, 'k1', 'evidence.attempts_exhausted').length, 0, 'no attempts_exhausted is written');
+    // U18: the code call's record is the first write that holds the secret (its output), so it is the refused write; the redacted record
+    // of that call is written before the refusal, and the scope write is never reached.
     assert.deepEqual(eventsOf(w.record, 'k1', 'evidence.secret_refused').map((e) => e.payload), [
-      { path: 'payload.path', pattern: 'aws_access_key', source: 'evidence.scope' },
+      { path: 'payload.output.raw', pattern: 'aws_access_key', source: 'evidence.model_call' },
     ]);
     assert.equal(JSON.stringify(w.record.all()).includes(SECRET), false, 'no stored event holds the fixture');
   });

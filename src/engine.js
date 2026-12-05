@@ -6,8 +6,9 @@
 // the only timestamps are the record's own.
 //
 // LIMITS (each is owned by a later unit; neither is changed here):
-// (a) Propose and code port calls are not recorded as evidence.model_call. Only triage and gauge calls are (the
-//     gauge is the triage role, spec 9.1). The record format is owned by U18, so the propose and code records are deferred.
+// (a) RESOLVED in U18 (spec 10.2 bullet 12). Propose and code port calls are recorded as evidence.model_call with role propose or code.
+//     The gauge is the triage role (spec 9.1). A propose record names the configured propose model (a reply has no model id, limit (e)).
+//     A code record names the reply's model, or 'code port' when the reply names none (Navigator decision, task kguzblgbt).
 // (b) code_work with done false is capped by CODE_WORK_MAX_ATTEMPTS outside Integrate, and by INTEGRATE_MAX_ATTEMPTS
 //     in Integrate (U8). The step budget stays as a backstop. When the budget stops a run, the cases still queued are
 //     dropped and nothing resumes them, even after a restart. A later run must submit a command to resume them.
@@ -53,7 +54,7 @@
 //     and their budgets stop the slot. A request that reaches gate 5 with no gauge port is blocked with no record (U9).
 //     Spec 10.2 bullet 11 is checked as configuration only:
 //     ports.models.propose is not compared with the model that answered a propose call, because a propose reply
-//     carries no model id. A reply from another gauge model throws with no model_call (see judgeGauge).
+//     carries no model id. A reply from another gauge model is recorded with ok false, then throws (U18; see judgeGauge).
 // (f) The coach text of a failed attempt is not stored (U8). After a restart, the first propose call for the slot has no
 //     coach. The attempt count and the stop are durable: they are read from evidence.slot_attempt. A fix is a later unit.
 //     A waiting question drops the attempt coach in the same way: the Answer starts a fill with no coach (U9; parent ruling 2).
@@ -98,6 +99,13 @@
 //     acceptance) applied while an interpret question waits closes that question first, with a system-written evidence.answer whose
 //     answer is 'superseded by <type>'. The question is then not open, so the case never has two interpret questions waiting.
 //     Owner item (8) may choose a different closing text. The mapped free-text path closes its own question with the user's text.
+// (v) U18 (spec 10.2 bullet 12; spec 10.3 bullet 18). Every model call is recorded (recordModelCall), and each attempt carries its code verdicts.
+//     Limits left open: a blocked code check (a check that cannot run, such as plan_files_in_graph without the graph port) returns blocked and
+//     writes no slot_attempt and no reason, because blocked reasons are not recorded anywhere (Navigator decision, task kieqlnttb). The
+//     propose model is 'propose port' when ports.models.propose is not configured. A code record's input holds the method and the step target;
+//     the tool result passed back to the port is not recorded, and the port's reply is never read a second time (U16 review finding 1).
+//     A secret in a model name leaves no model_call, only secret_refused. A gauge failure names its gauge criterion in failed, and that
+//     verdict is in evidence.model_call, not in verdicts, which hold the code criteria only (Navigator decision, task kvtkjly7b).
 // (s) A budget refusal of an interpret question writes an evidence.request with outcome refused, empty gates and the budget reason
 //     in refusal, with its request id, so each request is on the record (spec 10.3; parent ruling 2). The question is not asked. The
 //     refused request counts in the budget as every refused request does (requestsOf); the budget is used up, so no outcome changes.
@@ -152,6 +160,8 @@ export const MODEL_NAME_LIMIT = 200;
 // Reasons for a triage call that is refused (U11a). The interpret path and the tie path share the first two.
 const TRIAGE_NOT_CONFIGURED = 'the triage port or model is not configured';
 const TRIAGE_FOREIGN_REPLY = 'the reply did not come from the triage model';
+// U18: the reason of a code record whose reply has no expected shape.
+const CODE_SHAPE_REASON = 'code reply is not of the expected shape';
 const TRIAGE_NOT_OFFERED = 'triage answer not a legal step';
 
 const STEP_BUDGET = 200;
@@ -209,7 +219,28 @@ function mergeProblem(p) {
 // A slot attempt is one answer examined for one slot (spec 9.4, 10.3 bullet 18). A passed one names no coached criterion and
 // no failed criteria. A failed one names its coached criterion, which must be one of its failed criteria. The answer is kept
 // in the record, so the best attempt can be recomputed on resume (U8).
+// U18 (spec 10.3 bullet 18): an attempt may carry its code verdicts (add-only). A record without them stays valid.
 function slotAttemptProblem(p) {
+  const why = slotAttemptOutcomeProblem(p);
+  if (why !== null) return why;
+  return p.verdicts === undefined ? null : codeVerdictsProblem(p.verdicts);
+}
+
+// The code verdicts of one attempt, in priority order (U18). Each entry names its criterion and check, says whether it passed, and holds the
+// failure values (null for a pass). Only the shape is checked here.
+function codeVerdictsProblem(list) {
+  if (!Array.isArray(list)) return 'verdicts must be an array';
+  for (const v of list) {
+    if (!isPlainObject(v) || !nonEmpty(v.criterion) || !nonEmpty(v.check) || typeof v.passed !== 'boolean') {
+      return 'each verdict needs a criterion, a check and a boolean passed';
+    }
+    if (v.values !== null && !isPlainObject(v.values)) return 'verdict values must be null or a plain object';
+    if (v.passed && v.values !== null) return 'a passed verdict has null values';
+  }
+  return null;
+}
+
+function slotAttemptOutcomeProblem(p) {
   if (!nonEmpty(p.slot)) return 'slot must be a non-empty string';
   if (p.outcome !== 'passed' && p.outcome !== 'failed') return "outcome must be 'passed' or 'failed'";
   if (!stringList(p.failed)) return 'failed must be an array of non-empty strings';
@@ -462,8 +493,9 @@ const SECRET_REASON = 'secret_in_payload';
 // A triage choice holds only {action, target, slot} of steps in input and output, never case text or reasoning. A
 // gauge call (U7, the triage role as gauge) holds the criterion and the validated answer in input, and the raw verdict
 // in output. The answer is stored inline, as the owner's decision for U7 (storage of answers is owner item (e)).
-function modelCallPayload({ model, input, output, result }) {
-  return { role: 'triage', model, input, output, result };
+// U18: the role is given by the caller (triage, propose or code). It defaults to triage, so the triage and gauge records keep their fields.
+function modelCallPayload({ model, input, output, result, role = 'triage' }) {
+  return { role, model, input, output, result };
 }
 
 // The model a triage reply names, cut to MODEL_NAME_LIMIT characters (review round 5). A string or a number is a name. Any other value,
@@ -1071,6 +1103,31 @@ export function createEngine({
     recordSecretRefusal(run, { caseId: err.caseId, path: err.path, pattern: err.pattern, source: err.source });
   }
 
+  // Every model call is recorded with its role, model, input, output and result of validation (U18; spec 10.2 bullet 12). The write goes
+  // through the secret check. When the check refuses the record, a redacted record of the same call is written first, with no input, output
+  // or reason that holds the secret (Navigator decision, task k0nv1rnqv, option A). The refusal is then thrown, and the step runner (or the
+  // submit's writeOrBlock) blocks the case on it. For a code reply this is new (U18): its arguments are recorded, so a secret in them blocks
+  // the case before the tool runs. A redacted record that the check refuses too (the model name holds the secret) is skipped.
+  function recordModelCall(run, caseId, role, fields) {
+    try {
+      appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({ role, ...fields }), false);
+    } catch (err) {
+      if (!(err instanceof SecretRefusal)) throw err;
+      try {
+        appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
+          role,
+          model: fields.model,
+          input: { redacted: true },
+          output: { refused: true },
+          result: { ok: false, reason: SECRET_REASON },
+        }), false);
+      } catch (inner) {
+        if (!(inner instanceof SecretRefusal)) throw inner;
+      }
+      throw err;
+    }
+  }
+
   // Runs one write of the case. A SecretRefusal from it blocks the case and returns false. Any other error is thrown, as before.
   function writeOrBlock(run, caseId, write) {
     try {
@@ -1117,8 +1174,60 @@ export function createEngine({
     const refusal = egressGate(run, caseId, role, classes);
     if (refusal !== null) return refusal;
     const reply = callPort(ports, role, method, arg);
-    if (role === 'code' && method === 'next') return codeNextReply(reply);
-    return strippedReply(reply);
+    if (role !== 'code') return strippedReply(reply);
+    // U18: a code call is recorded from the same copy that the engine goes on with. The port's reply is read once, here (U16 review finding 1),
+    // and the record never reads the port's object again. A reply that the copy refuses is recorded with a fixed marker, then the refusal is thrown.
+    let copy;
+    try {
+      copy = method === 'next' ? codeNextReply(reply) : strippedReply(reply);
+    } catch (err) {
+      recordCodeCall(run, caseId, method, arg, null);
+      throw err;
+    }
+    recordCodeCall(run, caseId, method, arg, copy);
+    return copy;
+  }
+
+  // The record of one code call (U18; spec 10.2 bullet 12). It reads only the copy the engine uses. Its input is the method and the step
+  // target; the tool result passed back to the port is not recorded (limit (v)). A null copy is a reply the copy refused.
+  function recordCodeCall(run, caseId, method, arg, copy) {
+    const input = { method, target: arg?.step?.target ?? null };
+    if (copy === null) {
+      recordModelCall(run, caseId, 'code', {
+        model: 'code port',
+        input,
+        output: { raw: '[the reply could not be read]', truncated: false },
+        result: { ok: false, reason: CODE_SHAPE_REASON },
+      });
+      return;
+    }
+    recordModelCall(run, caseId, 'code', { model: codeModelName(copy), input, output: boundedRawOf(copy), result: codeReplyResult(copy, method) });
+  }
+
+  // The model of a code record: the reply's model when it is a non-empty string, cut to MODEL_NAME_LIMIT characters, else the fixed text
+  // 'code port' (U18; Navigator decision, task kguzblgbt). No model name is invented.
+  function codeModelName(reply) {
+    try {
+      const named = reply?.model;
+      if (typeof named === 'string' && nonEmpty(named)) return named.slice(0, MODEL_NAME_LIMIT);
+    } catch {
+      // A reply whose model cannot be read names no model.
+    }
+    return 'code port';
+  }
+
+  // The validation result of a code reply (U18): the shape that codeWork reads for 'run' ({ done, evidence }) and that codeWorkByCall reads
+  // for 'next' ({ done: true } or { call }, and copyable). Read in the same way; a reply that cannot be read is not ok.
+  function codeReplyResult(reply, method) {
+    let ok;
+    try {
+      ok = method === 'run'
+        ? isPlainObject(reply) && typeof reply.done === 'boolean' && Array.isArray(reply.evidence)
+        : isPlainObject(reply) && (reply.done === true || isPlainObject(reply.call)) && structuredClone(reply) !== undefined;
+    } catch {
+      ok = false;
+    }
+    return ok ? { ok: true, reason: null } : { ok: false, reason: CODE_SHAPE_REASON };
   }
 
   // A reply that cannot be stripped is neither written nor blocked (U17). The stand-in is passed on as the reply, so the malformed-reply
@@ -1189,32 +1298,33 @@ export function createEngine({
     if (isGateBlock(answer)) return { blocked: answer.blocked };
     const offered = candidates.map(shape);
     if (!fromTriageModel(answer)) {
-      appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
+      recordModelCall(run, caseId, 'triage', {
         model: modelNameOf(answer, ports.models.gauge),
         input: offered,
         output: boundedRawOf(answer),
         result: { ok: false, reason: TRIAGE_FOREIGN_REPLY },
-      }), false);
+      });
       return { blocked: TRIAGE_FOREIGN_REPLY };
     }
     const model = modelNameOf(answer, ports.models.gauge);
     const chosen = answer.choice !== null && typeof answer.choice === 'object' ? shape(answer.choice) : null;
     const index = chosen === null ? -1 : candidates.findIndex((s) => isDeepStrictEqual(shape(s), chosen));
     if (index === -1) {
-      appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
+      recordModelCall(run, caseId, 'triage', {
         model,
         input: offered,
         output: null,
         result: { ok: false, reason: 'not an offered step' },
-      }), false);
+      });
       return { blocked: TRIAGE_NOT_OFFERED };
     }
-    appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
+    // The success result has the same fields as the interpret record (U18): ok and reason.
+    recordModelCall(run, caseId, 'triage', {
       model,
       input: offered,
       output: offered[index],
-      result: { ok: true },
-    }), false);
+      result: { ok: true, reason: null },
+    });
     return { step: candidates[index] };
   }
 
@@ -1301,8 +1411,8 @@ export function createEngine({
   // 5 to 10). Each reply is read against the answer's strings and recorded as a triage model call (spec 10.2 bullet 12).
   // Returns null when every gauge criterion passes, or { criterion, kind, values } for the first failure, where kind is
   // No or Not sure. The gauge gets a copy of the answer, so the answer that is written is the one the code criteria
-  // examined. An unreadable reply records its model_call with ok false, then throws TypeError. A reply from another model
-  // throws with no model_call: that call goes unrecorded (decision 3 of U7; spec 10.2 bullet 12 is not met for it).
+  // examined. An unreadable reply records its model_call with ok false, then throws TypeError. A reply from another model is
+  // recorded with ok false too, then throws (U18; spec 10.2 bullet 12).
   // U17: a call that the egress gate refuses returns its blocked result (isGateBlock) in place of the null or the verdict.
   function judgeGauge(run, caseId, slot, gaugeCriteria, body) {
     const strings = answerStringsOf(body);
@@ -1317,6 +1427,13 @@ export function createEngine({
       }, GAUGE_CLASSES);
       if (isGateBlock(reply)) return reply;
       if (reply === null || typeof reply !== 'object' || reply.model !== ports.models.gauge) {
+        // A reply from another model, or none, is recorded with ok false before the throw (U18; spec 10.2 bullet 12). The throw is unchanged.
+        recordModelCall(run, caseId, 'triage', {
+          model: modelNameOf(reply, ports.models.gauge),
+          input: { criterionId: criterion.id, criterionVersion: criterion.version, slot, answer: body },
+          output: boundedRawOf(reply),
+          result: { ok: false, reason: TRIAGE_FOREIGN_REPLY },
+        });
         throw new TypeError('gauge port must return { model, verdict } with the configured gauge model');
       }
       const read = readGaugeVerdict(reply.verdict, strings);
@@ -1325,12 +1442,7 @@ export function createEngine({
       if (!read.ok) result = { ok: false, reason: read.problems.join('; ') };
       else if (read.downgrade !== null) result = { ok: false, reason: read.downgrade };
       else result = { ok: true };
-      appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
-        model: reply.model,
-        input,
-        output: gaugeOutput(reply.verdict),
-        result,
-      }), false);
+      recordModelCall(run, caseId, 'triage', { model: reply.model, input, output: gaugeOutput(reply.verdict), result });
       if (!read.ok) throw new TypeError('gauge reply refused: ' + read.problems.join('; '));
       if (read.verdict === 'Yes') continue;
       const values = read.verdict === 'No' ? { reason: read.reason, quote: read.quote } : { reason: read.reason };
@@ -1503,6 +1615,14 @@ export function createEngine({
       const reply = gatedCall(run, caseId, 'propose', 'fill', coach === null ? args : { ...args, coach }, proposeClassesOf(context));
       if (isGateBlock(reply)) return blocked(caseId, reply.blocked);
       const read = readEnvelope(reply, slotDef, step.targets);
+      // Every propose call is recorded with its validation result (U18; spec 10.2 bullet 12). The model is the configured propose model, since a
+      // propose reply carries no model id (limit (e)); 'propose port' when none is configured.
+      recordModelCall(run, caseId, 'propose', {
+        model: nonEmpty(ports?.models?.propose) ? ports.models.propose : 'propose port',
+        input: coach === null ? args : { ...args, coach },
+        output: boundedRawOf(reply),
+        result: read.ok ? { ok: true, reason: null } : { ok: false, reason: read.problems.join('; ') },
+      });
       if (!read.ok) throw new TypeError('propose reply refused: ' + read.problems.join('; '));
       const { envelope } = read;
       if (envelope.kind === 'tool_request' || envelope.kind === 'ask_user') {
@@ -1534,6 +1654,14 @@ export function createEngine({
       }));
       const stuck = verdicts.find(({ verdict }) => verdict?.blocked !== undefined);
       if (stuck !== undefined) return blocked(caseId, stuck.verdict.blocked);
+      // Each code verdict of this attempt, in priority order (U18; spec 10.3 bullet 18). A failed verdict carries its values, a pass carries null.
+      // A blocked check never reaches here: it returns above and writes no attempt (documented limit (v)).
+      const codeVerdicts = verdicts.map(({ criterion, verdict }) => ({
+        criterion: criterion.id,
+        check: criterion.check,
+        passed: verdict === null,
+        values: verdict === null ? null : (verdict.values ?? null),
+      }));
       // A failed code criterion is coached first, and only an answer that passes every code criterion reaches the gauge.
       // The failed list holds every failed code criterion; the coached one is the first failed in priority order.
       let examined;
@@ -1552,7 +1680,9 @@ export function createEngine({
         const judged = judgeGauge(run, caseId, step.slot, gaugeCriteria, envelope.body);
         if (isGateBlock(judged)) return blocked(caseId, judged.blocked);
         if (judged === null) {
-          appendSlotAttempt(run, caseId, { slot: step.slot, outcome: 'passed', coached: null, failed: [], answer: envelope.body });
+          appendSlotAttempt(run, caseId, {
+            slot: step.slot, outcome: 'passed', coached: null, failed: [], answer: envelope.body, verdicts: codeVerdicts,
+          });
           return writeAnswer(run, caseId, slotDef, step.slot, envelope.body);
         }
         // Not sure is a failed verdict (spec 9.3, 10.3 bullet 8): it is coached with the fixed Not sure text.
@@ -1564,7 +1694,7 @@ export function createEngine({
         };
       }
       appendSlotAttempt(run, caseId, {
-        slot: step.slot, outcome: 'failed', coached: examined.coached, failed: examined.failed, answer: envelope.body,
+        slot: step.slot, outcome: 'failed', coached: examined.coached, failed: examined.failed, answer: envelope.body, verdicts: codeVerdicts,
       });
       // The refusal coach, if any, was shown to the call that gave this answer, so it is spent here.
       attemptCoach = { criterionId: examined.coached, text: examined.text };
@@ -1897,12 +2027,12 @@ export function createEngine({
     // The record names the model that answered, so a foreign reply is recorded under its own model (review round 3, finding 1).
     const answeredBy = modelNameOf(reply, ports.models.gauge);
     // The input holds the user's text, so this write is the one that refuses a secret in free text (U17). The text is then never applied.
-    const written = writeOrBlock(run, caseId, () => appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({
+    const written = writeOrBlock(run, caseId, () => recordModelCall(run, caseId, 'triage', {
       model: answeredBy,
       input: { text, events: closed, question: waiting === null ? null : QUESTION_TEXT },
       output: read.ok ? { candidates: read.candidates, droppedCount: read.dropped.length } : boundedRawOf(reply),
       result: read.ok ? { ok: true, reason: null } : { ok: false, reason: read.reason },
-    }), false));
+    }));
     if (!written) return { ok: true, events: run.appended, outcome: run.outcomes.get(caseId) };
     if (!read.ok) return askUser(run, caseId, view, waiting, 'malformed');
     const decision = decide(read.candidates);

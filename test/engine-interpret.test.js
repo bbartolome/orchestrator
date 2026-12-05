@@ -182,8 +182,9 @@ describe('U11 Intake: a high-confidence reply applies the event (spec 7.2)', () 
     assert.equal(engine.state('c1').state, 'Define');
     assert.equal(countOf(record, 'c1', 'change.accepted'), 1);
 
+    // The propose call of the Define fill that the acceptance starts is recorded after the triage call (U18), so there are two records.
     const modelCalls = eventsOf(record, 'c1', 'evidence.model_call');
-    assert.equal(modelCalls.length, 1);
+    assert.equal(modelCalls.length, 2);
     assert.equal(modelCalls[0].payload.role, 'triage');
     assert.equal(modelCalls[0].payload.model, GAUGE);
     assert.equal(modelCalls[0].payload.input.text, 'yes, go ahead');
@@ -449,7 +450,7 @@ describe('U11 Define: amend and approval by free text (spec 7.2, 10.4 bullet 4)'
 });
 
 describe('U11 no action from free text (spec 6, 7.2; engine.js limit (m))', () => {
-  it('spec 6, 7.2, review finding 3: in Define with the requirements slot unfilled the closed list is empty, so submitText is refused with NO_ACTION_TEXT, with no triage call, no model_call and no request', (t) => {
+  it('spec 6, 7.2, review finding 3: in Define with the requirements slot unfilled the closed list is empty, so submitText is refused with NO_ACTION_TEXT, with no triage call, no triage model_call and no request', (t) => {
     const { record, engine, calls } = setup(t);
     openIntake(engine, 'c1');
     assert.equal(engine.submit(cmd('change.accepted', 'c1')).ok, true);
@@ -458,7 +459,8 @@ describe('U11 no action from free text (spec 6, 7.2; engine.js limit (m))', () =
 
     assert.deepEqual(engine.submitText({ caseId: 'c1', actor: USER, text: 'yes, go ahead' }), { ok: false, reason: NO_ACTION_TEXT });
     assert.equal(calls.triage, 0);
-    assert.equal(countOf(record, 'c1', 'evidence.model_call'), 0);
+    // Only the propose record of the acceptance's fill is there (U18); submitText adds no model_call.
+    assert.deepEqual(eventsOf(record, 'c1', 'evidence.model_call').map((e) => e.payload.role), ['propose']);
     assert.equal(countOf(record, 'c1', 'evidence.request'), 0);
   });
 });
