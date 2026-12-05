@@ -38,7 +38,8 @@
 //     gate 2 runs before gate 4 (spec 9.6; parent ruling 1). Example: the user_questions budget is 2, Q1 and Q2 are answered,
 //     and the model asks Q1 again. It is refused with "the user_questions budget of 2 is used up", and the slot stops with
 //     "slot requests exhausted: plan". A question that still waits with the same key returns its request id, with no record
-//     and no spend (U9; parent ruling 3).
+//     and no spend (U9; parent ruling 3). The gate 5 refusal coach carries the gauge's free-text reason. This is gauge output
+//     carried into the coach, not yet capped or fixed (open item; U9 review).
 //     Gate 5 uses judgeGauge with the fixed necessity criterion; a stored answer enters a propose call as data (spec 10.7).
 //     The Answer command's closed-case refusal is not tested: a closed case needs the approval path (U10).
 import crypto from 'node:crypto';

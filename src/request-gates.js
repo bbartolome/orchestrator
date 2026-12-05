@@ -38,7 +38,8 @@ const gateRecord = (gate, result, detail) => ({ gate, result, detail });
 function gate1(request, allowlist) {
   if (request.kind === 'ask_user') return gateRecord(1, 'pass', 'a question is permitted in the propose role');
   if (allowlist.includes(request.tool)) return gateRecord(1, 'pass', `${request.tool} is a read-only tool`);
-  return gateRecord(1, 'refuse', `${request.tool} is not a permitted tool in the propose role`);
+  // The refusal text is fixed: the tool name is model-supplied, so it is not echoed into the record's detail or the coach (U9).
+  return gateRecord(1, 'refuse', 'the requested tool is not permitted in the propose role');
 }
 
 // A question is one question: one line, with at most one question mark. A closed check on the text, and a heuristic: it cannot

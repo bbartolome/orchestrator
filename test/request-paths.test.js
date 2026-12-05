@@ -101,14 +101,24 @@ describe('U9 tool request path: gate 1 and the coach (spec 9.6 gate 1, 10.3 bull
     assert.equal(w.proposeArgs[1].coach.criterionId, 'plan_verifiable');
     assert.equal(
       w.proposeArgs[1].coach.text,
-      'The request was not carried out: search_graph is not a permitted tool in the propose role. ' +
+      'The request was not carried out: the requested tool is not permitted in the propose role. ' +
         'Continue with the known data, or give a better request reason.',
     );
     assert.equal(w.toolCalls.length, 0, 'no tool call');
     assert.equal(countOf(w.record, 'evidence.slot_attempt'), 1, 'only the passing answer is an attempt');
     const [req] = requestsOf(w.record);
     assert.equal(req.outcome, 'refused');
-    assert.deepEqual(req.gates, [{ gate: 1, result: 'refuse', detail: 'search_graph is not a permitted tool in the propose role' }]);
+    assert.deepEqual(req.gates, [{ gate: 1, result: 'refuse', detail: 'the requested tool is not permitted in the propose role' }]);
+  });
+
+  it('a tool name the model sent is not echoed into the refusal coach or the gate detail (U9)', (t) => {
+    const sent = 'zz_model_tool_name';
+    const w = world(t, { replies: [toolReq({ tool: sent }), PASSING] });
+    w.fill();
+    assert.ok(!w.proposeArgs[1].coach.text.includes(sent), 'the coach text does not carry the model-supplied tool name');
+    const [req] = requestsOf(w.record);
+    assert.ok(!req.gates[0].detail.includes(sent), 'the gate 1 detail does not carry the model-supplied tool name');
+    assert.equal(req.tool, sent, 'the tool name is kept in the record as the request, not in its text');
   });
 });
 
@@ -216,7 +226,7 @@ describe('U9 tool request path: the request budget stops the slot (spec 10.3 bul
     assert.equal(w.proposeArgs[1].coach.criterionId, 'plan_verifiable');
     assert.equal(
       w.proposeArgs[1].coach.text,
-      'The request was not carried out: search_graph is not a permitted tool in the propose role. ' +
+      'The request was not carried out: the requested tool is not permitted in the propose role. ' +
         'Continue with the known data, or give a better request reason.',
     );
   });
@@ -386,7 +396,7 @@ describe('U9 coaches: the attempt coach of a failed answer survives a request (s
       hasFile: hasAllFiles,
     });
     w.fill();
-    assert.match(w.proposeArgs[2].coach.text, /^The request was not carried out: write_file is not a permitted tool/);
+    assert.match(w.proposeArgs[2].coach.text, /^The request was not carried out: the requested tool is not permitted in the propose role/);
     assert.deepEqual(w.proposeArgs[3].coach, w.proposeArgs[1].coach, 'the sent request cleared the refusal, and the attempt coach is back');
     assert.deepEqual(w.toolCalls, [{ caseId: 'c1', tool: 'search_graph', arguments: { query: 'page' } }]);
   });
