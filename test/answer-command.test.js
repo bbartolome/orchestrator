@@ -145,6 +145,22 @@ describe('U9 Answer command: refusals (spec 10.4, 9.5; U9)', () => {
     assert.deepEqual(w.sendAnswer({ requestId: 'req-404' }), { ok: false, reason: 'no question of this case has this requestId' });
   });
 
+  it('an answer must name a question of this case: a requestId of another case is refused, and the same id is taken in its own case', (t) => {
+    const w = world(t, [question(), question(), PASSING]);
+    w.approveRequirements(); // c1 asks req-1
+    for (const row of [
+      { type: 'change.created', actor: USER, payload: {} },
+      { type: 'change.accepted', actor: USER, payload: {} },
+      { type: 'evidence.slot_filled', actor: { kind: 'system' }, payload: { slot: 'requirements', requirementIds: ['r1'] } },
+    ]) w.record.append({ caseId: 'c2', ...row });
+    const asked = w.engine.submit({ type: 'change.requirements_approved', caseId: 'c2', actor: USER, payload: {} });
+    assert.equal(asked.outcome.requestId, 'req-2', 'c2 asks its own question');
+    assert.deepEqual(w.engine.submit({ type: 'answer', caseId: 'c1', actor: USER, payload: { requestId: 'req-2', answer: 'x' } }),
+      { ok: false, reason: 'no question of this case has this requestId' });
+    assert.equal(countOf(w.record, 'evidence.answer'), 0, 'nothing is written for c1');
+    assert.equal(w.engine.submit({ type: 'answer', caseId: 'c2', actor: USER, payload: { requestId: 'req-2', answer: 'The page is /about.' } }).ok, true);
+  });
+
   it('a question takes one answer: a second answer to the same question is refused', (t) => {
     const w = world(t, [question(), PASSING]);
     w.approveRequirements();

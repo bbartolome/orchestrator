@@ -213,6 +213,12 @@ describe('U9 tool request path: the request budget stops the slot (spec 10.3 bul
     const result = w.fill();
     assert.equal(result.outcome.status, 'waiting', 'the passing answer after one refusal fills the slot');
     assert.equal(requestsOf(w.record)[0].outcome, 'refused');
+    assert.equal(w.proposeArgs[1].coach.criterionId, 'plan_verifiable');
+    assert.equal(
+      w.proposeArgs[1].coach.text,
+      'The request was not carried out: search_graph is not a permitted tool in the propose role. ' +
+        'Continue with the known data, or give a better request reason.',
+    );
   });
 });
 
