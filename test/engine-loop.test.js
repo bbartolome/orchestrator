@@ -63,7 +63,7 @@ function fakePorts(record, {
     triage: {
       choose: ({ candidates }) => {
         calls.triage += 1;
-        return { model: 'fake-triage', choice: candidates[0] };
+        return { model: 'fake-gauge', choice: candidates[0] };
       },
     },
     propose: {
