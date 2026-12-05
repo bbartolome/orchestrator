@@ -195,6 +195,29 @@ describe('policy rules: the priority between results (decision c; spec 10.6 bull
     assert.deepEqual(orderPolicyResults(items).map((r) => `${r.rule}/${r.s}`), ['policy.a/b', 'policy.a/z', 'policy.z/a']);
   });
 
+  it('items that tie up to the justification, the property and the object are ordered by those fields, in either input order', () => {
+    const base = { kind: 'block', rule: 'policy.a', s: 'w1' };
+    const byJustification = [
+      { ...base, p: 'isA', o: 'BlockedWorkItem', justification: 'j2' },
+      { ...base, p: 'isA', o: 'BlockedWorkItem', justification: 'j1' },
+    ];
+    const byProperty = [
+      { ...base, p: 'z', o: 'BlockedWorkItem', justification: 'j' },
+      { ...base, p: 'a', o: 'BlockedWorkItem', justification: 'j' },
+    ];
+    const byObject = [
+      { ...base, p: 'isA', o: 'Y', justification: 'j' },
+      { ...base, p: 'isA', o: 'X', justification: 'j' },
+    ];
+    const sequence = (items) => orderPolicyResults(items).map((r) => `${r.p}/${r.o}/${r.justification}`);
+    assert.deepEqual(sequence(byJustification), ['isA/BlockedWorkItem/j1', 'isA/BlockedWorkItem/j2']);
+    assert.deepEqual(sequence([...byJustification].reverse()), ['isA/BlockedWorkItem/j1', 'isA/BlockedWorkItem/j2']);
+    assert.deepEqual(sequence(byProperty), ['a/BlockedWorkItem/j', 'z/BlockedWorkItem/j']);
+    assert.deepEqual(sequence([...byProperty].reverse()), ['a/BlockedWorkItem/j', 'z/BlockedWorkItem/j']);
+    assert.deepEqual(sequence(byObject), ['isA/X/j', 'isA/Y/j']);
+    assert.deepEqual(sequence([...byObject].reverse()), ['isA/X/j', 'isA/Y/j']);
+  });
+
   it('orderPolicyResults refuses a result whose kind is not in the rank table', () => {
     assert.throws(() => orderPolicyResults([{ kind: 'limit', rule: 'x', s: 'a', p: 'p', o: 'o' }]), TypeError);
     assert.throws(() => orderPolicyResults('not an array'), TypeError);
