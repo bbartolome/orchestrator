@@ -144,6 +144,11 @@ describe('policy rules: the overlay of the task case (spec 8.3; spec 10.6 bullet
     const overlay = { caseId: 't', changes: [], graph: { kind: 'hint', triples: [] } };
     assert.throws(() => evaluatePolicyRules({ facts: facts(), overlay, scope }), /overlay\.graph is an 'overlay' graph/);
   });
+
+  it('an overlay graph of kind overlay that carries a triple with a hint is refused (spec 10.6 bullet 4)', () => {
+    const overlay = { caseId: 't', changes: [], graph: { kind: 'overlay', triples: [{ s: 'file:a.js', p: 'changed', o: 'written', hint: true }] } };
+    assert.throws(() => evaluatePolicyRules({ facts: facts(), overlay, scope }), /hint/);
+  });
 });
 
 describe('policy rules: the priority between results (decision c; spec 10.6 bullet 9)', () => {
@@ -157,9 +162,15 @@ describe('policy rules: the priority between results (decision c; spec 10.6 bull
     assert.deepEqual(results.map((r) => r.kind), ['violation', 'mandatory']);
   });
 
-  it('the order of the overlay changes does not change the results', () => {
-    const forward = evaluatePolicyRules({ facts: facts(), overlay: task([{ path: MIGRATION, content: 'x' }, { path: FORBIDDEN, content: 'y' }]), scope });
-    const reversed = evaluatePolicyRules({ facts: facts(), overlay: task([{ path: FORBIDDEN, content: 'y' }, { path: MIGRATION, content: 'x' }]), scope });
+  it('the order of the overlay changes does not change the results, including the kept justification when two changes share a result key', () => {
+    // Both migration files give the same (rule, task, requiresTask, WriteRollback) key, so the kept row is the one with the smaller justification.
+    const two = { migrations: [MIGRATION, 'db/migrations/000_roles.sql'] };
+    const a = { path: 'db/migrations/000_roles.sql', content: 'x' };
+    const b = { path: MIGRATION, content: 'y' };
+    const forward = evaluatePolicyRules({ facts: facts(), overlay: task([b, a]), scope: two });
+    const reversed = evaluatePolicyRules({ facts: facts(), overlay: task([a, b]), scope: two });
+    assert.equal(forward.length, 1);
+    assert.ok(forward[0].justification.includes('?f is db/migrations/000_roles.sql'), forward[0].justification);
     assert.deepEqual(reversed, forward);
   });
 
@@ -200,13 +211,19 @@ describe('policy rules: trust, versions and inputs (spec 10.6 bullets 2, 5 and 9
     }
   });
 
-  it('the order of the fact triples does not change the results (raw triple arrays, so no graph sorts them first)', () => {
-    const triples = [{ s: 'work:w1', p: 'dependsOn', o: 'work:p1' }, { s: 'work:p1', p: 'isA', o: 'OpenWorkItem' }];
-    const overlay = task([{ path: MIGRATION, content: 'x' }]);
-    const first = evaluatePolicyRules({ facts: { kind: 'fact', triples }, overlay, scope });
-    const reversed = evaluatePolicyRules({ facts: { kind: 'fact', triples: [...triples].reverse() }, overlay, scope });
+  it('the order of the fact triples does not change the results, including the kept justification when two dependencies share a result key', () => {
+    // w1 depends on two open work items, so two rows share the (block rule, w1, isA, BlockedWorkItem) key. Raw triple arrays keep the order.
+    const triples = [
+      { s: 'work:w1', p: 'dependsOn', o: 'work:p2' },
+      { s: 'work:w1', p: 'dependsOn', o: 'work:p1' },
+      { s: 'work:p1', p: 'isA', o: 'OpenWorkItem' },
+      { s: 'work:p2', p: 'isA', o: 'OpenWorkItem' },
+    ];
+    const first = evaluatePolicyRules({ facts: { kind: 'fact', triples }, scope: {} });
+    const reversed = evaluatePolicyRules({ facts: { kind: 'fact', triples: [...triples].reverse() }, scope: {} });
+    assert.equal(first.length, 1);
+    assert.ok(first[0].justification.includes('?p is work:p1'), first[0].justification);
     assert.deepEqual(reversed, first);
-    assert.equal(first.length, 2);
   });
 
   it('the inputs are not changed by an evaluation', () => {

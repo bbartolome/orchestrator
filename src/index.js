@@ -6,4 +6,4 @@ export { createGraphPort, makeOverlay, integrateOverlay, GRAPH_QUERY_TOOLS } fro
 export { applyChanges, createIndex, indexFiles } from './indexer.js';
 export { infer, createOntologyPort, candidates } from './inference.js';
 export { ONTOLOGY, ONTOLOGY_VERSION, validateOntology } from './ontology.js';
-export { POLICY_RULES, POLICY_RANK, POLICY_VERSION, evaluatePolicyRules, orderPolicyResults, scopeMembers, validatePolicyRules } from './policy-rules.js';
+export { POLICY_RULES, POLICY_RANK, POLICY_VERSION, evaluatePolicyRules, forbiddenMembers, orderPolicyResults, scopeMembers, validatePolicyRules } from './policy-rules.js';

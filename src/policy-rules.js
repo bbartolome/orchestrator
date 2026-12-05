@@ -174,8 +174,9 @@ function checkFacts(facts) {
   if (facts.triples.some((t) => t.hint !== undefined)) throw new TypeError('facts has a triple with a hint; hints are not an input (spec 10.6)');
 }
 
-// The task case and its changes, from an overlay made by makeOverlay: a non-empty caseId, a changes array whose paths are normalized, and
-// a graph of kind overlay with no hint. Absent overlay: no task case and no change. Any other shape is a TypeError.
+// The task case and its changes, from an overlay made by makeOverlay: a non-empty caseId and a changes array whose paths are normalized.
+// The overlay's graph is optional; when it is given it must be of kind overlay and carry no hint. Absent overlay: no task case and no
+// change. Any other shape is a TypeError.
 function taskOf(overlay) {
   if (overlay === undefined || overlay === null) return { taskCases: new Set(), changes: [] };
   if (!isObject(overlay) || !nonEmpty(overlay.caseId) || !Array.isArray(overlay.changes)) {
@@ -260,7 +261,8 @@ const byPriority = (a, b) =>
   || byText(a.justification, b.justification);
 
 // The policy results in the fixed priority: violation first, then block, then mandatory task (decision c). Within a kind the tiebreak is the
-// rule id, then the subject, the property, the object and the justification, so the output depends only on the set of results. It returns
+// rule id, then the subject, the property, the object and the justification. Two inputs that are equal on all of these keep their input
+// order (the sort is stable); evaluatePolicyRules never produces two such results, because it keeps one per (rule, s, p, o). It returns
 // a sorted copy: the input array is not changed, and no result is removed. The engine calls it when it applies the priority (spec 10.6
 // bullet 9).
 export function orderPolicyResults(results) {
