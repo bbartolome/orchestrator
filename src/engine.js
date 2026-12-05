@@ -2123,9 +2123,9 @@ export function createEngine({
     return { ok: true, events: run.appended };
   }
 
-  // resume (U19; decision c, parent condition 4). It runs a case again after a settings change. It accepts only a case whose latest
-  // event is an evidence.egress_refused: the case stopped at a refused call, and nothing has moved since. The case then runs as any
-  // queued case does: the gate, the step budget and the attempt counts are those of a first call. It writes no event of its own.
+  // resume (U19; decision c, parent condition 4, Navigator decision h). It runs a case again after a settings change. It accepts a case
+  // that is not Closed and has an egress refusal in its history. The case then runs as any queued case does: the gate, the step budget
+  // and the attempt counts are those of a first call, and the gate decides again. It writes no event of its own.
   function resume(caseId) {
     if (isSettingsCaseId(caseId)) throw new SettingsCaseError(caseId);
     const snap = snapshot();
@@ -2133,8 +2133,10 @@ export function createEngine({
     if (entries.length === 0) return { ok: false, reason: 'unknown case' };
     const view = viewOf(snap, caseId);
     if (view.state.state === 'Closed') return { ok: false, reason: 'case is closed and must not open again' };
-    if (entries.at(-1).event.type !== 'evidence.egress_refused') {
-      return { ok: false, reason: 'the case is not blocked by an egress refusal' };
+    // A case with an egress refusal anywhere in its history (Navigator decision h). The gate decides again on each call, and the U17 dedupe
+    // writes no second refusal, so a case that moved on after a refusal can still run once the setting allows it.
+    if (!entries.some(({ event }) => event.type === 'evidence.egress_refused')) {
+      return { ok: false, reason: 'the case has no egress refusal in its history' };
     }
     const run = newRun();
     enqueue(run, caseId);
