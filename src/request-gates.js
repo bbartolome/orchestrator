@@ -96,6 +96,8 @@ function gate4(request, key, view, graphQuery) {
   }
   if (graphQuery === undefined) return { gate: gateRecord(4, 'not_built', 'the code graph port is not configured') };
   const r = graphQuery(request);
+  // A rejected request is refused here, before gate 5 (code decides permission, spec 9.6): no gauge call is made for it.
+  if (r.status === 'rejected') return { gate: gateRecord(4, 'refuse', 'the code graph refuses the arguments of this request') };
   if (r.status === 'answered' && Array.isArray(r.items) && r.items.length > 0) {
     return { gate: gateRecord(4, 'known', 'the code graph answers this request'), known: r };
   }
@@ -118,6 +120,7 @@ export function runGates({ request, slotDef, view, used, allowlist = READ_ONLY_T
   }
   const four = gate4(request, key, view, graphQuery);
   gates.push(four.gate);
+  if (four.gate.result === 'refuse') return { gates, outcome: 'refused', key };
   if (four.gate.result === 'known') return { gates, outcome: 'known', key, known: four.known };
   return { gates, outcome: 'proceed', key };
 }

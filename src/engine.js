@@ -104,7 +104,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
 import { legalSteps, selectStep } from './legal-steps.js';
 import { NECESSITY_CRITERION, NOT_SURE_COACH, REQUEST_REFUSED_COACH, getSlotDefinitions, readEnvelope } from './slot-contracts.js';
-import { READ_ONLY_TOOLS, requestKey, runGates } from './request-gates.js';
+import { GRAPH_TOOLS, READ_ONLY_TOOLS, requestKey, runGates } from './request-gates.js';
 import { checkPlanFilesInGraph, checkPlanCriteriaCovered, checkPlanNoCycles, fillCoachText } from './code-criteria.js';
 import { VERDICTS, answerStringsOf, checkModelsDiffer, gaugeProblem, readGaugeVerdict } from './gauge.js';
 import { NO_ACTION_TEXT, QUESTION_TEXT, REASON_TEXT, closedEventsFor, decide, parseInterpretation } from './interpret.js';
@@ -1066,12 +1066,12 @@ export function createEngine({
     const limit = slotDef.budget[envelope.kind === 'ask_user' ? 'user_questions' : 'tool_requests'];
     // The graph half of gate 4 (U12). With no graph query the half is not_built, so graphQuery stays undefined.
     let graphQuery;
-    if (graphConfigured() && envelope.kind === 'tool_request') {
+    if (graphConfigured() && envelope.kind === 'tool_request' && GRAPH_TOOLS.includes(envelope.tool)) {
       graphQuery = (req) => checkedGraphResult(ports.graph.query(caseId, req.tool, structuredClone(req.arguments)));
     } else if (graphConfigured()) {
       // U12 limit: no criterion has a subject field in the case state, so the ask_user graph half has no rows yet (spec 10.3
-      // bullet 15). The gate then passes on the miss.
-      graphQuery = () => ({ status: 'not_built', query: 'ask_user', reason: 'no graph row names this criterion' });
+      // bullet 15). A non-graph tool has no graph query either. The gate then passes on the miss.
+      graphQuery = () => ({ status: 'not_built', query: envelope.kind, reason: 'no graph query applies to this request' });
     }
     const ran = runGates({ request: envelope, slotDef, view, used, allowlist: readOnlyTools, graphQuery });
     const gates = [...ran.gates];
@@ -1114,7 +1114,7 @@ export function createEngine({
     }
     // A graph tool is answered by the graph port, not the tool port (U12; spec 10.3 bullet 17). Gate 1 has already checked that the
     // tool is on the allowlist. With no graph query the call is blocked with no record, as with the gauge port above.
-    if (READ_ONLY_TOOLS.includes(envelope.tool)) {
+    if (GRAPH_TOOLS.includes(envelope.tool)) {
       if (!graphConfigured()) return { status: 'blocked', reason: 'graph port not configured: the tool needs the code graph (U12)' };
       const graphResult = checkedGraphResult(ports.graph.query(caseId, envelope.tool, structuredClone(envelope.arguments)));
       writeRecord('sent', { tool_result: graphResult });

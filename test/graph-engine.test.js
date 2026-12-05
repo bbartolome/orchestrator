@@ -140,6 +140,20 @@ describe('U12 graph port: a graph miss passes to gate 5 and the call is recorded
   });
 });
 
+describe('U12 graph port: a rejected query refuses at gate 4, with no gauge call (spec 9.6; U12 review finding 1)', () => {
+  it('a graph answer of status rejected refuses the request at gate 4: no necessity call, and the request record ends at gate 4', (t) => {
+    const graph = counting({ status: 'rejected', query: 'graph_locate', reason: 'the symbol argument is not an identifier' });
+    const w = world(t, { replies: [toolReq(), PASSING], query: graph.query });
+    w.fill();
+    assert.equal(necessityCalls(w.record).length, 0, 'gate 5 makes no model call for a rejected request');
+    const [req] = requestsOf(w.record);
+    assert.equal(req.outcome, 'refused');
+    assert.deepEqual(req.gates.map((g) => [g.gate, g.result]), [[1, 'pass'], [2, 'pass'], [3, 'pass'], [4, 'refuse']]);
+    assert.equal(req.gates[3].detail, 'the code graph refuses the arguments of this request');
+    assert.equal(w.toolCalls.length, 0, 'no tool call is made');
+  });
+});
+
 describe('U12 graph port: no graph query (spec 10.3 bullet 17; U12)', () => {
   it('gate 4 is not_built, and a graph_locate call after gate 5 is blocked with no request record', (t) => {
     const w = world(t, { replies: [toolReq(), PASSING] });
@@ -215,7 +229,7 @@ describe('U12 graph port: the allowlist is checked first (spec 10.3 bullet 17; U
     w.fill();
     assert.equal(w.toolCalls.length, 1, 'the tool port is called once');
     assert.deepEqual(w.toolCalls[0], { caseId: 'c1', tool: 'search_graph', arguments: { query: 'page' } });
-    assert.equal(graph.calls.length, 1, 'the graph is asked at gate 4 only, never on the sent path');
+    assert.equal(graph.calls.length, 0, 'the graph is not asked for a non-graph tool, at gate 4 or on the sent path');
     const [req] = requestsOf(w.record);
     assert.equal(req.outcome, 'sent');
     assert.deepEqual(req.tool_result, { hits: ['page.js'] });

@@ -36,6 +36,21 @@ function indexOf(t, files) {
   return applyChanges(createIndex(SOURCE), readTree(dir));
 }
 
+describe('graph query port: identifiers and overlay deletes (U12 review findings 4 and 5)', () => {
+  it('a Unicode symbol the indexer declares can be located, because the argument check uses the lexer classes', () => {
+    const index = applyChanges(createIndex(SOURCE), [{ path: 'src/u.js', content: 'export function café() {}' }]);
+    const result = createGraphPort({ index }).query('c1', 'graph_locate', { symbol: 'café' });
+    assert.equal(result.status, 'answered');
+    assert.equal(result.items.length, 1);
+  });
+
+  it('an overlay that deletes a path the base does not hold is refused when the port is built, not on a query (TypeError)', () => {
+    const index = applyChanges(createIndex(SOURCE), [{ path: 'src/a.js', content: 'export const a = 1;' }]);
+    const overlay = makeOverlay('A', [{ path: 'src/none.js', content: null }]);
+    assert.throws(() => createGraphPort({ index, overlays: new Map([['A', overlay]]) }), TypeError);
+  });
+});
+
 describe('graph query port (U12)', () => {
   it('GRAPH_QUERY_TOOLS has exactly the six query names', () => {
     assert.deepStrictEqual(Object.keys(GRAPH_QUERY_TOOLS).sort(), [

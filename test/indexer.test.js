@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyChanges, createIndex, indexFiles, normalizePath } from '../src/indexer.js';
+import { applyChanges, createIndex, indexFiles, isIdentifierName, normalizePath } from '../src/indexer.js';
 
 // U12 indexer (spec 8.2, 8.3, 10.5). Fixture repos are built in a temp dir that each test removes; nothing else is read or written.
 
@@ -259,10 +259,20 @@ describe('normalizePath and indexFiles input (U12)', () => {
   });
 });
 
+describe('identifier names share the lexer classes (U12 review finding 4)', () => {
+  it('isIdentifierName accepts a Unicode name and rejects a digit first, an empty string, and a hyphen', () => {
+    assert.equal(isIdentifierName('café'), true);
+    assert.equal(isIdentifierName('_x$1'), true);
+    assert.equal(isIdentifierName('1x'), false);
+    assert.equal(isIdentifierName(''), false);
+    assert.equal(isIdentifierName('a-b'), false);
+  });
+});
+
 describe('no model, no network in the indexer (U12)', () => {
-  it('every import in src/indexer.js and src/code-graph.js is a ./ path or a node: built-in', () => {
+  it('every import in src/indexer.js, src/code-graph.js and src/graph-query.js is a ./ path or a node: built-in', () => {
     const IMPORT = /^import\s[^;]*?\bfrom\s*['"]([^'"]+)['"]|^import\s*['"]([^'"]+)['"]/gm;
-    for (const file of ['../src/indexer.js', '../src/code-graph.js']) {
+    for (const file of ['../src/indexer.js', '../src/code-graph.js', '../src/graph-query.js']) {
       const text = fs.readFileSync(new URL(file, import.meta.url), 'utf8');
       const specs = [...text.matchAll(IMPORT)].map((m) => m[1] ?? m[2]);
       assert.ok(specs.length > 0, `${file} has imports`);

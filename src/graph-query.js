@@ -9,7 +9,7 @@
 // (4) A query result is known to the engine only when items are non-empty; an empty answer is a miss.
 
 import { makeGraph } from './code-graph.js';
-import { applyChanges, normalizePath } from './indexer.js';
+import { applyChanges, isIdentifierName, normalizePath } from './indexer.js';
 
 export const GRAPH_QUERY_TOOLS = Object.freeze({
   graph_locate: { query: 'Locate', subject: 'symbol' },
@@ -29,7 +29,6 @@ const NOT_BUILT = Object.freeze({
   Precedent: 'change-case history is not in the code graph (U12 limit)',
   Constraint: 'task-case scope is not in the code graph (U12 limit)',
 });
-const SYMBOL_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const FILE_PREFIX = 'file:';
 const SYMBOL_PREFIX = 'symbol:';
 
@@ -158,7 +157,7 @@ function argumentProblem(subject, args) {
   const keys = Reflect.ownKeys(args);
   if (keys.length !== 1 || keys[0] !== subject) return REASON.keys;
   const value = args[subject];
-  if (subject === 'symbol') return isNonEmptyString(value) && SYMBOL_NAME.test(value) ? null : REASON.symbol;
+  if (subject === 'symbol') return isNonEmptyString(value) && isIdentifierName(value) ? null : REASON.symbol;
   if (!isNonEmptyString(value)) return REASON.file;
   try {
     normalizePath(value);
@@ -174,6 +173,14 @@ function argumentProblem(subject, args) {
 export function createGraphPort({ index, overlays = new Map() }) {
   if (index?.graph?.kind !== 'fact') throw new TypeError("index is an index state whose graph is a 'fact' graph");
   if (!(overlays instanceof Map)) throw new TypeError('overlays is a Map from caseId to overlay');
+  // An overlay that deletes a path the base does not hold is a configuration error. It is found here, at construction, not on a query.
+  for (const overlay of overlays.values()) {
+    for (const change of overlay.changes) {
+      if (change.content === null && !index.files.has(change.path)) {
+        throw new TypeError('an overlay deletes a path that the base does not hold');
+      }
+    }
+  }
   const base = index.graph;
   const views = new WeakMap();
   const viewOf = (overlay) => {

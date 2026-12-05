@@ -329,6 +329,16 @@ describe('U9 request gates: the pure module (spec 9.6, 10.3 bullets 14 to 17; U9
     assert.equal(hit.known, live, 'the known value is the live answer, not the stored one');
   });
 
+  it('gate 4 graph half: a rejected graph answer refuses at gate 4, so gate 5 (a model call) never runs (spec 9.6: code decides permission; U12)', () => {
+    const graphCall = toolCall({ tool: 'graph_locate', arguments: { symbol: 'a-b' } });
+    const rejected = { status: 'rejected', query: 'graph_locate', reason: 'the symbol argument is not an identifier' };
+    const out = runGates({ request: graphCall, slotDef, view: caseFile(), used: 0, allowlist: READ_ONLY_TOOLS, graphQuery: () => rejected });
+    assert.equal(out.outcome, 'refused');
+    assert.equal(out.gates.length, 4, 'gate 5 is not in the run');
+    assert.deepEqual(out.gates.at(-1), { gate: 4, result: 'refuse', detail: 'the code graph refuses the arguments of this request' });
+    assert.equal(out.gates.some((g) => g.gate === 5), false);
+  });
+
   it('a stopped run gives only the gates it ran, and a proceed run gives gates 1 to 4 for gate 5 to follow', () => {
     assert.deepEqual(run(toolCall(), { allowlist: [] }).gates.map((g) => g.gate), [1]);
     const proceed = run(question());

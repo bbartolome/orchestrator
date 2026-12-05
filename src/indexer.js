@@ -71,6 +71,13 @@ const ID_START = /[\p{ID_Start}$_]/u;
 const ID_PART = /[\p{ID_Continue}$‌‍]/u;
 const OPENERS = '({[', CLOSERS = ')}]';
 
+// True for a JavaScript identifier name, with the same character classes as the lexer, so a name the indexer declares can be located.
+export function isIdentifierName(name) {
+  if (typeof name !== 'string' || name === '') return false;
+  const [first, ...rest] = [...name];
+  return ID_START.test(first) && rest.every((c) => ID_PART.test(c));
+}
+
 // Tokens are { kind: 'ident' | 'str' | 'num' | 'tmpl' | 'punct', value, depth }. depth is the bracket depth outside any bracket the
 // token opens or closes. Comments are skipped; a template is one token; a string ends at its quote or at a line end.
 function tokenize(text) {
