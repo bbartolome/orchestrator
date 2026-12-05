@@ -17,6 +17,8 @@ const ROLE = { kind: 'role', role: 'builder' };
 const NO_CHILDREN = { openChildren: 0 };
 const ONE_CHILD = { openChildren: 1 };
 const OUTCOME_PASSES = { acceptanceEvidence: true, blockerOpen: false, openChildren: 0 };
+// The U10 approval guard: a slot must be filled in this entry before the user may approve.
+const SLOT_FILLED = { slotFilled: true };
 const MERGE_FACTS = [
   'merged',
   'mandatoryChecksPass',
@@ -53,9 +55,9 @@ function throwsCaseState(fn, message) {
 const CHANGE_HAPPY = [
   [ev('change.created'), {}],
   [ev('change.accepted'), {}],
-  [ev('change.requirements_approved'), {}],
-  [ev('change.plan_approved'), {}],
-  [ev('change.tasks_resolved'), NO_CHILDREN],
+  [ev('change.requirements_approved', {}, USER), SLOT_FILLED],
+  [ev('change.plan_approved', {}, USER), SLOT_FILLED],
+  [ev('change.tasks_resolved', {}, SYS), NO_CHILDREN],
   [ev('change.outcome_accepted', {}, USER), OUTCOME_PASSES],
 ];
 const TASK_HAPPY = [
@@ -96,11 +98,11 @@ function walk(kind) {
 const CHANGE_EDGES = [
   ['change.created', 'None', 'Intake', {}, USER],
   ['change.accepted', 'Intake', 'Define', {}, USER],
-  ['change.requirements_approved', 'Define', 'Plan', {}, USER],
-  ['change.plan_approved', 'Plan', 'Execute', {}, USER],
-  ['change.task_escalated', 'Execute', 'Plan', {}, USER],
-  ['change.tasks_resolved', 'Execute', 'Verify', NO_CHILDREN, USER],
-  ['change.criterion_unmet', 'Verify', 'Plan', { acceptanceEvidence: false }, USER],
+  ['change.requirements_approved', 'Define', 'Plan', SLOT_FILLED, USER],
+  ['change.plan_approved', 'Plan', 'Execute', SLOT_FILLED, USER],
+  ['change.task_escalated', 'Execute', 'Plan', {}, SYS],
+  ['change.tasks_resolved', 'Execute', 'Verify', NO_CHILDREN, SYS],
+  ['change.criterion_unmet', 'Verify', 'Plan', { acceptanceEvidence: false }, SYS],
   ['change.outcome_accepted', 'Verify', 'Closed', OUTCOME_PASSES, USER],
   ['change.rejected', 'Intake', 'Closed', NO_CHILDREN, USER],
   ['change.duplicate', 'Intake', 'Closed', NO_CHILDREN, USER],
@@ -284,7 +286,7 @@ describe('5.2 task.scope_violation happens only when outOfScope is true', () => 
 describe('11 guards: change.tasks_resolved is refused while a child is open', () => {
   it('is refused when openChildren is 1', () => {
     assert.deepEqual(
-      checkEvent(stateAt('change', 'Execute'), ev('change.tasks_resolved'), ONE_CHILD),
+      checkEvent(stateAt('change', 'Execute'), ev('change.tasks_resolved', {}, SYS), ONE_CHILD),
       refused('guard failed for change.tasks_resolved'),
     );
   });
@@ -542,6 +544,88 @@ describe('10.4 closure actor table: each closure allows only its listed actor ki
       }
     });
   }
+});
+
+describe('U10 approval actors and guards (spec 10.4 bullets 1 to 3; spec 10.1 bullet 6)', () => {
+  // The two approvals, each with the state it is written from.
+  const APPROVALS = [
+    ['change.requirements_approved', 'Define'],
+    ['change.plan_approved', 'Plan'],
+  ];
+  // The three system-only events, each with its state and facts that pass its guard.
+  const SYSTEM_ONLY = [
+    ['change.task_escalated', 'Execute', {}],
+    ['change.tasks_resolved', 'Execute', NO_CHILDREN],
+    ['change.criterion_unmet', 'Verify', { acceptanceEvidence: false }],
+  ];
+
+  // spec 10.4 bullets 2 and 3: only the user approves the requirements and the plan.
+  it('a role cannot write change.requirements_approved or change.plan_approved', () => {
+    for (const [type, from] of APPROVALS) {
+      const state = stateAt('change', from);
+      const event = ev(type, {}, ROLE);
+      const reason = `actor kind role may not write ${type}`;
+      assert.deepEqual(checkEvent(state, event, SLOT_FILLED), refused(reason));
+      throwsCaseState(() => applyEvent(state, event), reason);
+    }
+  });
+
+  // spec 10.4 bullets 2 and 3: the system does not approve the requirements or the plan.
+  it('a system actor cannot write change.requirements_approved or change.plan_approved', () => {
+    for (const [type, from] of APPROVALS) {
+      const state = stateAt('change', from);
+      const event = ev(type, {}, SYS);
+      const reason = `actor kind system may not write ${type}`;
+      assert.deepEqual(checkEvent(state, event, SLOT_FILLED), refused(reason));
+      throwsCaseState(() => applyEvent(state, event), reason);
+    }
+  });
+
+  // spec 10.1 bullet 4 (each event records its actor) and spec 10.4 bullet 1 (a model changes a
+  // case only through a proposal): the system alone writes these three events, so a user is refused.
+  it('a user cannot write the three system-only change events', () => {
+    for (const [type, from, facts] of SYSTEM_ONLY) {
+      const state = stateAt('change', from);
+      const event = ev(type, {}, USER);
+      const reason = `actor kind user may not write ${type}`;
+      assert.deepEqual(checkEvent(state, event, facts), refused(reason));
+      throwsCaseState(() => applyEvent(state, event), reason);
+    }
+  });
+
+  // spec 5.1 diagram line 130 (Intake --> Define : accepted) and spec 10.4 bullet 1: the user
+  // decides the intake, so a role is refused and a user is allowed.
+  it('change.accepted by a role is refused, and by a user is allowed', () => {
+    const state = stateAt('change', 'Intake');
+    const reason = 'actor kind role may not write change.accepted';
+    assert.deepEqual(checkEvent(state, ev('change.accepted', {}, ROLE)), refused(reason));
+    throwsCaseState(() => applyEvent(state, ev('change.accepted', {}, ROLE)), reason);
+    assert.deepEqual(checkEvent(state, ev('change.accepted', {}, USER)), { ok: true });
+    assert.equal(applyEvent(state, ev('change.accepted', {}, USER)).state, 'Define');
+  });
+
+  // spec 5.1 diagram lines 131 and 132 and spec 10.4 bullets 2 and 3: a user approval needs
+  // slotFilled true. With no facts, or slotFilled false, the guard fails.
+  it('a user approval is refused unless slotFilled is true', () => {
+    for (const [type, from] of APPROVALS) {
+      const state = stateAt('change', from);
+      const event = ev(type, {}, USER);
+      const reason = `guard failed for ${type}`;
+      assert.deepEqual(checkEvent(state, event, {}), refused(reason));
+      assert.deepEqual(checkEvent(state, event, { slotFilled: false }), refused(reason));
+      assert.deepEqual(checkEvent(state, event, SLOT_FILLED), { ok: true });
+    }
+  });
+
+  // spec 10.2 bullet 1: the legal steps come from the case state and the facts. The slot fact
+  // decides whether each approval is offered from Define or Plan.
+  it('legalSteps offers each approval from its state only when slotFilled is true', () => {
+    for (const [type, from] of APPROVALS) {
+      const state = stateAt('change', from);
+      assert.equal(legalSteps(state, { slotFilled: false }).includes(type), false);
+      assert.equal(legalSteps(state, SLOT_FILLED).includes(type), true);
+    }
+  });
 });
 
 describe('10.1 bullet 7 (a task case has exactly one parent)', () => {

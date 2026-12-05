@@ -408,3 +408,30 @@ describe('12 decision 3 (purity): the module imports only case-state.js and has 
     assert.ok(!/\bmodel\b/i.test(code), 'the rules must not name a model');
   });
 });
+
+// U10 (spec 6 lines 180-184, spec 10.4 line 858). The approval is guarded by slotFilled === true in case-state.js, so fill_slot is
+// offered whenever the slot is empty, and ask_approval is offered only when the slot is filled and the guarded approval is legal.
+describe('U10 slot steps: fill_slot is offered while the slot is empty; ask_approval only when filled (spec 6, 10.4 line 858)', () => {
+  it('Define and Plan with an empty slot give fill_slot, with no approval legal yet', () => {
+    assert.deepEqual(at(change('Define'), { slotFilled: false }), [{ action: 'fill_slot', slot: 'requirements', target: null }]);
+    assert.deepEqual(at(change('Plan'), { slotFilled: false }), [{ action: 'fill_slot', slot: 'plan', target: null }]);
+  });
+
+  it('after a re-entry into Plan (change.task_escalated) with the slot empty, the plan is filled again first (spec 7.5; U10 plan guard)', () => {
+    assert.deepEqual(
+      at(change('Plan'), { slotFilled: false }, { type: 'change.task_escalated' }),
+      [{ action: 'fill_slot', slot: 'plan', target: null }],
+    );
+  });
+
+  it('a filled Define slot gives the requirements approval, with the three options (spec 10.4 bullet 4)', () => {
+    assert.deepEqual(at(change('Define'), { slotFilled: true }), [
+      { action: 'ask_approval', target: 'change.requirements_approved', options: ['Approve', 'Amend', 'Reject'] },
+    ]);
+  });
+
+  it('an absent slotFilled gives no step in Define or Plan (fail closed)', () => {
+    assert.deepEqual(at(change('Define'), {}), []);
+    assert.deepEqual(at(change('Plan'), {}), []);
+  });
+});

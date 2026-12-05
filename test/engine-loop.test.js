@@ -270,7 +270,11 @@ describe('engine loop: evidence, escalation and release (spec 7.4, 10.1)', () =>
     assert.equal(countOf(record, 'c1', 'change.task_escalated'), 1);
   });
 
-  it('a replanned work item is released again in the new Execute entry, and the parent waits while that child is open (spec 7.4; pendingWorkItem counts from the entry)', (t) => {
+  it('a replanned work item is released again in the new Execute entry, and the parent waits while that child is open (spec 7.4; pendingWorkItem counts from the entry; U10 plan guard)', (t) => {
+    // U10: the plan must be filled again after the re-entry, before the user approves it. No gauge port here: the child stays open
+    // in Understand, so the parent stays blocked, as the test needs. The parent's own plan fill is blocked for the same reason, so
+    // the refilled plan is written as the propose role would write it (evidence.plan, then evidence.slot_filled, both after the
+    // re-entry). The U10 guard then lets the user approve it.
     const { record, engine } = setup(t, {
       engineOptions: { selfCheckMaxRetries: 0 },
       portOptions: { selfCheckPasses: false },
@@ -281,6 +285,14 @@ describe('engine loop: evidence, escalation and release (spec 7.4, 10.1)', () =>
     engine.submit(cmd('task.scope_recorded', firstChild.caseId, PROPOSE));
     assert.equal(countOf(record, 'c1', 'change.task_escalated'), 1);
     assert.equal(engine.state('c1').state, 'Plan');
+    // Before the refill, the approval is refused by the plan guard (U10; spec 10.4 bullet 2).
+    assert.deepEqual(engine.submit(cmd('change.plan_approved', 'c1')), {
+      ok: false,
+      reason: 'guard failed for change.plan_approved',
+    });
+    seed(record, 'c1', SYSTEM, 'evidence.plan', { workItems: [{ id: 'w1', objective: 'first', files: [], dependsOn: [], covers: [] }] });
+    seed(record, 'c1', SYSTEM, 'evidence.slot_filled', { slot: 'plan' });
+    assert.deepEqual(engine.steps('c1').map((s) => [s.action, s.target]), [['ask_approval', 'change.plan_approved']]);
 
     const replan = engine.submit(cmd('change.plan_approved', 'c1'));
     assert.equal(replan.ok, true);
@@ -837,6 +849,9 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     const { ports, fillArgs } = scripted(record, [MISSING_FILE], GRAPH_WITHOUT_X);
     const engine = createEngine({ record, ports });
     seedDefine(record, 'c1');
+    // U10: the approval needs the requirements slot filled. A legacy fill with no requirementIds is filled but gives no requirements
+    // evidence, so the plan check below is still blocked (see the legacy test further down).
+    seed(record, 'c1', SYSTEM, 'evidence.slot_filled', { slot: 'requirements' });
     // No requirements evidence: plan_criteria_covered (priority 2) is blocked, while plan_files_in_graph (priority 1) fails.
     const result = engine.submit(cmd('change.requirements_approved', 'c1'));
     assert.deepEqual(result.outcome, {
@@ -852,6 +867,8 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     const { ports, fillArgs } = scripted(record, [PASSING]);
     const engine = createEngine({ record, ports });
     seedDefine(record, 'c1');
+    // U10: the approval needs the requirements slot filled. The legacy fill gives no requirements evidence, so the plan is blocked.
+    seed(record, 'c1', SYSTEM, 'evidence.slot_filled', { slot: 'requirements' });
     const result = engine.submit(cmd('change.requirements_approved', 'c1'));
     assert.deepEqual(result.outcome, {
       status: 'blocked',
