@@ -4,7 +4,7 @@
 // Four profiles. The three presets (cloud, local-two, local-three) fill their kinds from the table PRESETS. The fourth, mixed (spec 4 table,
 // row Mixed), takes one kind per role from the setting event itself (payload key kinds, Navigator decision g).
 //
-// Decisions (driver record of the Navigator's answers, session 5ada05d388b04de48bcf1935efe207da):
+// Decisions (the Navigator's answers, recorded in the unit's handoff):
 // (e) the profile decides each role's kind and the sharing rule; the caller decides the names. checkNames refuses a name set that breaks
 //     the rule. The gauge name must differ from the propose name in every profile (the rule of checkModelsDiffer in gauge.js).
 // (b, f) validateSetting checks the payload of a settings.changed event: { repositoryId, profile, setting } and, for mixed only, kinds.

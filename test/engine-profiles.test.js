@@ -72,7 +72,7 @@ const accept = (w, caseId = 'c1') => {
 };
 
 describe('U19 settings command (decision b): an accepted setting is one settings.changed event and the store changes', () => {
-  it('the command appends one settings.changed event on the settings case, and the call sees the new setting at once', (t) => {
+  it('the command appends one settings.changed event on the settings case, with the payload and the user actor', (t) => {
     const w = world(t);
     set(w, 'mixed', { cloud: ['repository', 'user', 'case'] }, ALL_CLOUD);
     const events = w.record.all();
@@ -142,6 +142,7 @@ describe('U19 settings command: a refused command writes nothing (parent conditi
     const before = w.record.all().length;
     assert.match(w.engine.setRepositorySetting({ repositoryId: TEST_REPO, profile: 'mixed-x', setting: { cloud: [] }, actor: USER }).reason, /unknown profile/);
     assert.match(w.engine.setRepositorySetting({ repositoryId: TEST_REPO, profile: 'cloud', setting: { cloud: ['secrets'] }, actor: USER }).reason, /not known/);
+    assert.match(w.engine.setRepositorySetting({ repositoryId: TEST_REPO, profile: 'cloud', setting: { cloud: [] }, extra: 1, actor: USER }).reason, /key that is not known/);
     assert.equal(w.record.all().length, before);
   });
 
@@ -168,8 +169,8 @@ describe('U19 names (decision e): checked at construction when ports.models is g
     const w = world(t, { dir, models: null });
     set(w, 'local-two', { cloud: [] });
     assert.throws(
-      () => createEngine({ repositoryId: TEST_REPO, record: openEventRecord(dir), ports: { models: NAMES, propose: {}, gauge: {} } }),
-      /the triage model name must be a non-empty string/,
+      () => createEngine({ repositoryId: TEST_REPO, record: openEventRecord(dir), ports: { models: { propose: 'work', gauge: 'small', triage: 'small' }, propose: {}, gauge: {} } }),
+      /the code model name must be a non-empty string/,
     );
   });
 
@@ -183,14 +184,15 @@ describe('U19 names (decision e): checked at construction when ports.models is g
 });
 
 describe('U19 replay (decision f): a restart gives the same store, last by seq wins, and an invalid event throws', () => {
-  it('after a restart, the engine sees the last setting by seq', (t) => {
+  it('after a restart, the replayed store holds the last setting by seq: the call is made with no refusal', (t) => {
     const dir = tmpDir(t);
     const w = world(t, { dir });
-    set(w, 'cloud', { cloud: [] });
-    set(w, 'mixed', { cloud: ['case'] }, ALL_LOCAL);
-    const restarted = createEngine({ repositoryId: TEST_REPO, record: openEventRecord(dir), ports: { models: NAMES, propose: {}, gauge: {} } });
-    const result = restarted.setRepositorySetting({ repositoryId: TEST_REPO, profile: 'mixed', setting: { cloud: ['case'] }, kinds: ALL_LOCAL, actor: USER });
-    assert.equal(result.ok, true, 'a restarted engine takes new settings after its replay');
+    set(w, 'mixed', { cloud: [] }, ALL_CLOUD);
+    set(w, 'mixed', { cloud: ['repository', 'user', 'case'] }, ALL_LOCAL);
+    const restarted = world(t, { dir });
+    accept(restarted);
+    assert.equal(restarted.calls.propose.length, 1, 'the replayed setting is all local: the propose call is made');
+    assert.equal(eventsOf(restarted.record, 'c1', 'evidence.egress_refused').length, 0, 'no refusal: the store was rebuilt from the record');
   });
 
   it('an invalid settings event on the record makes createEngine throw, before any call', (t) => {
@@ -233,7 +235,7 @@ describe('U19 engine construction (decision d; parent condition 3)', () => {
 });
 
 describe('U19 gate reads the stored kind (decisions a and g; spec 4, spec 10.7 bullet 5)', () => {
-  it('a mixed setting with propose cloud refuses propose only, and the gauge still runs', (t) => {
+  it('a mixed setting with propose cloud refuses propose only: the propose port is not called', (t) => {
     const w = world(t);
     set(w, 'mixed', { cloud: [] }, { triage: 'local', gauge: 'local', propose: 'cloud', code: 'local' });
     const result = accept(w);
@@ -283,6 +285,10 @@ describe('U19 resume (decision c; parent condition 4): a refused call runs again
     assert.deepEqual(w.engine.resume('nope'), { ok: false, reason: 'unknown case' });
     w.record.append({ caseId: 'c2', actor: USER, type: 'change.created', payload: {} });
     assert.deepEqual(w.engine.resume('c2'), { ok: false, reason: 'the case has no egress refusal in its history' });
+    w.record.append({ caseId: 'c3', actor: USER, type: 'change.created', payload: {} });
+    assert.equal(w.engine.submit(cmd('change.withdrawn', 'c3')).ok, true, 'the case is withdrawn and closed');
+    assert.equal(w.engine.state('c3').state, 'Closed');
+    assert.deepEqual(w.engine.resume('c3'), { ok: false, reason: 'case is closed and must not open again' });
   });
 
   it('the review sequence: after the case moves on, a refusal of the same role and reason is not written again, and resume still runs the case once the setting allows it (Navigator decision h)', (t) => {
@@ -297,10 +303,11 @@ describe('U19 resume (decision c; parent condition 4): a refused call runs again
     assert.equal(approved.outcome.status, 'blocked');
     const refusals = eventsOf(w.record, 'c1', 'evidence.egress_refused').length;
     set(w, 'mixed', { cloud: [] }, ALL_LOCAL);
+    const proposeBefore = w.calls.propose.length;
     const after = w.engine.resume('c1');
     assert.equal(after.ok, true, 'resume accepts the case: it has a refusal in its history');
     assert.equal(eventsOf(w.record, 'c1', 'evidence.egress_refused').length, refusals, 'no second refusal is written');
-    assert.notEqual(after.outcome?.reason, 'egress_denied', 'the case is not blocked by the old setting');
+    assert.ok(w.calls.propose.length > proposeBefore, 'the plan propose call is made once the setting allows it');
   });
 
   it('resume on the settings case id throws SettingsCaseError', (t) => {

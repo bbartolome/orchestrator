@@ -761,6 +761,9 @@ export function answerWrites(slotDef, slot, body) {
   return { evidence: [['evidence.slot_filled', { slot }]] };
 }
 
+// The keys of a settings command (U19). Any other key is refused, so a stray key cannot be silently dropped. Frozen.
+const SETTINGS_COMMAND_KEYS = Object.freeze(['actor', 'kinds', 'profile', 'repositoryId', 'setting']);
+
 // The model names of a ports.models object, in the shape checkNames reads (U19, decision e). Triage and code are optional here.
 function namesOf(models) {
   return { propose: models.propose, gauge: models.gauge, triage: models.triage, code: models.code };
@@ -2098,6 +2101,9 @@ export function createEngine({
   // writes nothing. The store changes only through apply, after the append.
   function setRepositorySetting(command) {
     if (!isPlainObject(command)) return { ok: false, reason: 'command must be an object' };
+    if (!Object.keys(command).every((key) => SETTINGS_COMMAND_KEYS.includes(key))) {
+      return { ok: false, reason: 'the settings command has a key that is not known' };
+    }
     if (command.repositoryId !== repositoryId) return { ok: false, reason: "repositoryId is not this engine's repository" };
     const base = { repositoryId: command.repositoryId, profile: command.profile, setting: command.setting };
     const payload = Object.hasOwn(command, 'kinds') ? { ...base, kinds: command.kinds } : base;
