@@ -471,13 +471,13 @@ function targetsProblems(targets) {
   return valid ? [] : ['targets: must be an array of non-empty strings'];
 }
 
-// The request reason names one criterion of this slot and the unknown (spec 10.3 request reason bullet).
-function requestReasonProblems(reason, slot, label) {
+// The request reason is read for its shape only: a criterion id and an unknown, both non-empty strings. Whether the criterion
+// belongs to this slot is checked at gate 3 of the request, so a request that names another criterion is refused and coached
+// there, and is not thrown here (U9; spec 10.3 bullet 14).
+function requestReasonProblems(reason, label) {
   if (!isPlainObject(reason)) return [`${label}: must be a plain object with criterion_id and unknown`];
   const problems = keyProblems(reason, ['criterion_id', 'unknown'], ['criterion_id', 'unknown'], label);
-  if (hasKey(reason, 'criterion_id') && !slot.criteria.some((c) => c.id === reason.criterion_id)) {
-    problems.push(`${label}.criterion_id: must name a criterion of this slot`);
-  }
+  if (hasKey(reason, 'criterion_id') && !nonEmpty(reason.criterion_id)) problems.push(`${label}.criterion_id: must be a non-empty string`);
   if (hasKey(reason, 'unknown') && !nonEmpty(reason.unknown)) problems.push(`${label}.unknown: must be a non-empty string`);
   return problems;
 }
@@ -505,7 +505,7 @@ function replyProblems(reply, slot, targets) {
   // A field that is present is checked here. A missing field is reported once, by keyProblems.
   const check = (key, fn) => (hasKey(reply, key) ? fn(reply[key]) : []);
   const text = (key) => check(key, (v) => (nonEmpty(v) ? [] : [`reply.${key}: must be a non-empty string`]));
-  const reason = () => check('request_reason', (r) => requestReasonProblems(r, slot, 'reply.request_reason'));
+  const reason = () => check('request_reason', (r) => requestReasonProblems(r, 'reply.request_reason'));
   switch (kind) {
     case 'answer':
       return [...problems, ...check('body', (b) => answerProblems(b, slot, targets))];

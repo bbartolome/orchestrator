@@ -298,3 +298,21 @@ describe('U9 ask_user path: the question goes to the user (spec 9.5, 10.3 bullet
     assert.match(w.proposeArgs[1].coach.text, /the unknown is not shown to be necessary \(No\): the page name is already known/);
   });
 });
+
+describe('U9 request reason: a criterion outside the slot is refused at gate 3, not thrown (spec 10.3 bullet 14; U9)', () => {
+  it('a question naming a criterion the slot does not have is refused at gate 3 and coached, and the fill goes on', (t) => {
+    const outside = question({ request_reason: { criterion_id: 'no_such_criterion', unknown: 'the page name' } });
+    const w = world(t, { replies: [outside, PASSING] });
+    const result = w.fill();
+    assert.equal(result.ok, true, 'the reply is read, not thrown');
+    const [req] = requestsOf(w.record);
+    assert.equal(req.outcome, 'refused');
+    assert.deepEqual(req.gates.at(-1), { gate: 3, result: 'refuse', detail: 'no_such_criterion is not a criterion of this slot' });
+    assert.equal(
+      w.proposeArgs[1].coach.text,
+      'The request was not carried out: no_such_criterion is not a criterion of this slot. ' +
+        'Continue with the known data, or give a better request reason.',
+    );
+    assert.equal(countOf(w.record, 'evidence.plan'), 1, 'the next answer fills the plan');
+  });
+});
