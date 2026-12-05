@@ -327,6 +327,12 @@ const approvalSlotProblem = (p) => (Object.values(APPROVAL_SLOTS).includes(p.slo
 const amendmentProblem = (p) => approvalSlotProblem(p) ?? boundedTextProblem(p.text, 'amendment');
 const rejectionProblem = approvalSlotProblem;
 
+// U14 (spec 10.6 bullet 2): the payload of evidence.rules_versions is exactly the keys ontology and policy, each a non-empty string.
+const RULES_VERSION_KEYS = 'ontology,policy';
+const rulesVersionsProblem = (p) => (Object.keys(p).sort().join(',') === RULES_VERSION_KEYS && nonEmpty(p.ontology) && nonEmpty(p.policy)
+  ? null
+  : 'payload is exactly ontology and policy, each a non-empty string');
+
 // The evidence vocabulary (validated on write). The engine writes these. Most carry the system actor. An answer, an amendment and a
 // rejection carry the user's actor, because the user made them.
 const EVIDENCE_RULES = {
@@ -354,6 +360,8 @@ const EVIDENCE_RULES = {
   'evidence.blocker': idField('findingId'),
   'evidence.blocker_cleared': idField('findingId'),
   'evidence.model_call': (p) => (nonEmpty(p.role) && nonEmpty(p.model) ? null : 'role and model must be non-empty strings'),
+  // U14 (spec 10.6 bullet 2): the rule versions one inference used. The system actor writes it, once per inference use.
+  'evidence.rules_versions': rulesVersionsProblem,
 };
 // The evidence the code port may write, per state. Any other type, in any state, is refused.
 const CODE_EVIDENCE = {

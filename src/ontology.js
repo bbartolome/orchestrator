@@ -5,7 +5,7 @@
 // (1) Only the axioms of type DisjointClasses, DifferentIndividuals and EquivalentClasses are evaluated. Any other axiom must be a named entry.
 // (2) A named entry is recorded with its reason and is not evaluated (U13).
 
-export const ONTOLOGY_VERSION = 'orchestrator-ontology-1';
+export const ONTOLOGY_VERSION = 'orchestrator-ontology-2';
 
 const EVALUATED_TYPES = Object.freeze(['DisjointClasses', 'DifferentIndividuals', 'EquivalentClasses']);
 
@@ -28,8 +28,8 @@ export const ONTOLOGY = deepFreeze({
   axioms: [
     // Spec 8.2 row 5: a file cannot be both in scope and forbidden.
     { type: 'DisjointClasses', classes: ['InScopeFile', 'ForbiddenFile'] },
-    // Spec 8.2 row 6. No individuals are declared in U13.
-    { type: 'DifferentIndividuals', individuals: [] },
+    // Spec 8.2 row 6, spec 8.4 last paragraph (U14, decision e): the policies are individuals. Each is named in a policy rule head.
+    { type: 'DifferentIndividuals', individuals: ['ScopePolicy', 'WriteRollback'] },
     // Spec 8.2 candidate class HighImpactFile. The limit 40 is the spec 8.4 example, not a spec 8.2 value.
     {
       type: 'EquivalentClasses',
