@@ -40,6 +40,9 @@ export const SELF_CHECK_MAX_RETRIES = 2;
 // The limit on code work with done false in any state other than Integrate, counted from each entry into the state (U8).
 // A placeholder, like INTEGRATE_MAX_ATTEMPTS.
 export const CODE_WORK_MAX_ATTEMPTS = 3;
+// The longest answer a user may give (U9). A placeholder, like the other limits. The answer is data: it is type-checked and
+// length-capped, and nothing parses it (U11 owns free-text interpretation).
+export const ANSWER_MAX_LENGTH = 2000;
 
 const STEP_BUDGET = 200;
 const SYSTEM = Object.freeze({ kind: 'system' });
@@ -97,6 +100,74 @@ function slotAttemptProblem(p) {
   return nonEmpty(p.coached) && p.failed.includes(p.coached) ? null : 'a failed attempt names a coached criterion that is in failed';
 }
 
+// A request record (U9; spec 9.5, 9.6, 10.3 bullets 14 to 18). The gates run in order and stop at the first refusal, so the
+// last gate is the one that decided the outcome. A sent or waiting request has passed gate 5. A known request ends at a known
+// result, and a refused one never reaches a call. Only a waiting ask_user request is open for an answer, and only a sent
+// tool_request carries a tool_result.
+const REQUEST_KINDS = Object.freeze(['ask_user', 'tool_request']);
+const REQUEST_OUTCOMES = Object.freeze(['refused', 'known', 'sent', 'waiting']);
+const GATE_RESULTS = Object.freeze(['pass', 'refuse', 'known', 'not_built']);
+const present = (p, key) => Object.hasOwn(p, key) && p[key] !== undefined;
+
+// The gates in run order. Gate 4 may report not_built for the graph half, which is U12's and is not a refusal.
+function gatesProblem(gates) {
+  if (!Array.isArray(gates) || gates.length === 0) return 'gates must be a non-empty array';
+  const last = gates.length - 1;
+  for (const [i, g] of gates.entries()) {
+    if (!isPlainObject(g) || ![1, 2, 3, 4, 5].includes(g.gate)) return 'each gate needs a gate number from 1 to 5';
+    if (i > 0 && g.gate <= gates[i - 1].gate) return 'gates must run in order';
+    if (!GATE_RESULTS.includes(g.result)) return 'gate result must be pass, refuse, known or not_built';
+    if (typeof g.detail !== 'string') return 'gate detail must be a string';
+    if (g.result === 'refuse' && i !== last) return 'a refusal must be the last gate';
+    if (g.result === 'known' && (g.gate !== 4 || i !== last)) return 'a known result is the last gate, gate 4';
+    if (g.result === 'not_built' && g.gate !== 4) return 'only gate 4 may report not_built';
+  }
+  return null;
+}
+
+function requestProblem(p) {
+  if (!nonEmpty(p.requestId)) return 'requestId must be a non-empty string';
+  if (!nonEmpty(p.slot)) return 'slot must be a non-empty string';
+  if (!REQUEST_KINDS.includes(p.kind)) return "kind must be 'ask_user' or 'tool_request'";
+  if (!isPlainObject(p.reason) || !nonEmpty(p.reason.criterion_id) || !nonEmpty(p.reason.unknown)) {
+    return 'reason must hold a non-empty criterion_id and unknown';
+  }
+  if (!nonEmpty(p.key)) return 'key must be a non-empty string';
+  if (!REQUEST_OUTCOMES.includes(p.outcome)) return 'outcome must be refused, known, sent or waiting';
+  const gatesWhy = gatesProblem(p.gates);
+  if (gatesWhy !== null) return gatesWhy;
+  const last = p.gates.at(-1);
+  if (p.outcome === 'refused' && last.result !== 'refuse') return 'a refused request ends at a refusing gate';
+  if (p.outcome === 'known' && last.result !== 'known') return 'a known request ends at a known result';
+  if ((p.outcome === 'sent' || p.outcome === 'waiting') && !(last.gate === 5 && last.result === 'pass')) {
+    return 'a sent or waiting request has passed gate 5';
+  }
+  if (p.kind === 'ask_user') {
+    if (p.outcome === 'sent') return 'an ask_user request is never sent';
+    if (!nonEmpty(p.question)) return 'an ask_user request needs a question';
+    if (present(p, 'tool') || present(p, 'args')) return 'an ask_user request has no tool or args';
+  } else {
+    if (p.outcome === 'waiting') return 'a tool_request is never waiting';
+    if (!nonEmpty(p.tool) || !isPlainObject(p.args)) return 'a tool_request needs a tool and plain-object args';
+    if (present(p, 'question')) return 'a tool_request has no question';
+  }
+  if (p.outcome === 'known' && !present(p, 'known')) return 'a known request needs known';
+  if (p.outcome !== 'known' && present(p, 'known')) return 'known is only for a known request';
+  if (p.outcome === 'sent' && !present(p, 'tool_result')) return 'a sent request needs tool_result';
+  if (p.outcome !== 'sent' && present(p, 'tool_result')) return 'tool_result is only for a sent request';
+  return null;
+}
+
+// The answer is data, not an instruction (spec 10.7): it enters a propose call as a context field and nothing reads it as
+// an instruction. Only the user actor may write it (checked in the command path). It is type-checked and length-capped here.
+function answerProblem(p) {
+  if (!nonEmpty(p.requestId)) return 'requestId must be a non-empty string';
+  if (!nonEmpty(p.key)) return 'key must be a non-empty string';
+  if (typeof p.answer !== 'string' || p.answer.trim().length === 0) return 'answer must be a non-empty string';
+  if (p.answer.length > ANSWER_MAX_LENGTH) return `answer must be at most ${ANSWER_MAX_LENGTH} characters`;
+  return null;
+}
+
 // The evidence vocabulary (validated on write). The engine writes all of these with a system actor.
 const EVIDENCE_RULES = {
   'evidence.slot_filled': (p) => {
@@ -115,6 +186,8 @@ const EVIDENCE_RULES = {
   'evidence.attempt': (p) => (nonEmpty(p.step) && nonEmpty(p.state) ? null : 'step and state must be non-empty strings'),
   'evidence.attempts_exhausted': (p) => (nonEmpty(p.state) ? null : 'state must be a non-empty string'),
   'evidence.slot_attempt': slotAttemptProblem,
+  'evidence.request': requestProblem,
+  'evidence.answer': answerProblem,
   'evidence.blocker': idField('findingId'),
   'evidence.blocker_cleared': idField('findingId'),
   'evidence.model_call': (p) => (nonEmpty(p.role) && nonEmpty(p.model) ? null : 'role and model must be non-empty strings'),
@@ -201,6 +274,15 @@ function slotAttemptsOf(view, slot) {
     .map(({ event }) => event.payload);
 }
 
+// The requests of one slot and one kind since the entry into the current state (U9). Read from the record only: each item is the
+// payload of one evidence.request, in order. Refused requests count too, so the budget counts every request that was examined.
+function requestsOf(view, slot, kind) {
+  return view.evidence
+    .filter(({ event, index }) => event.type === 'evidence.request' && event.payload.slot === slot &&
+      event.payload.kind === kind && index > view.entryIndex)
+    .map(({ event }) => event.payload);
+}
+
 // Why a slot may not be asked again, or null (spec 9.4, 10.3 bullets 11 and 12). Two failed attempts in a row that coached the
 // same criterion are no progress. Otherwise the budget caps all answers examined, passed or failed.
 function slotStopOf(attempts, budgetAttempts) {
@@ -260,6 +342,8 @@ export function createEngine({
   codeWorkMaxAttempts = CODE_WORK_MAX_ATTEMPTS,
   selfCheckMaxRetries = SELF_CHECK_MAX_RETRIES,
   newCaseId = () => crypto.randomUUID(),
+  // The id of each request record (U9). Tests inject fixed ids; the answer refers to the request by this id.
+  newRequestId = () => crypto.randomUUID(),
   // Test seam. The real rules never return two steps of the top rank, so a tie needs this.
   legalStepsOf = legalSteps,
 }) {
@@ -476,6 +560,12 @@ export function createEngine({
   function appendSlotAttempt(run, caseId, payload) {
     assertEvidence('evidence.slot_attempt', payload);
     appendEvent(run, caseId, SYSTEM, 'evidence.slot_attempt', payload, false);
+  }
+
+  // A request record (U9) is written without a requeue, as a slot attempt is: no rule reads it as a fact.
+  function appendRequest(run, caseId, payload) {
+    assertEvidence('evidence.request', payload);
+    appendEvent(run, caseId, SYSTEM, 'evidence.request', payload, false);
   }
 
   const stopIfRefused = (caseId, result) => (result.ok ? null : blocked(caseId, result.reason));
