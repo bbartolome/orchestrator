@@ -31,6 +31,9 @@
 //     until U12. Gate 3 checks that the criterion belongs to the slot, not that it is open (per-criterion verdicts are not
 //     recorded). The results of a fill (known and sent tool results) are not persisted: after a restart they come back only when
 //     a request repeats and gate 4 finds it known. A question's "one question" check is a heuristic (one line, one question mark).
+//     A known request spends no budget. A second known hit on one request key in the same state entry stops the slot as no
+//     progress (U9). The request budget stop is not a record: after a re-advance, the next propose call may write one more
+//     refused request before the stop.
 //     Gate 5 uses judgeGauge with the fixed necessity criterion; a stored answer enters a propose call as data (spec 10.7).
 //     The Answer command's closed-case refusal is not tested: a closed case needs the approval path (U10).
 import crypto from 'node:crypto';
@@ -306,12 +309,26 @@ function slotAttemptsOf(view, slot) {
 }
 
 // The requests of one slot and one kind since the entry into the current state (U9). Read from the record only: each item is the
-// payload of one evidence.request, in order. Refused requests count too, so the budget counts every request that was examined.
+// payload of one evidence.request, in order. A known request spends no budget: its answer or result is already on the record.
+// Refused, waiting and sent requests all count, so the budget counts every request that was examined and was not known.
 function requestsOf(view, slot, kind) {
   return view.evidence
     .filter(({ event, index }) => event.type === 'evidence.request' && event.payload.slot === slot &&
-      event.payload.kind === kind && index > view.entryIndex)
+      event.payload.kind === kind && event.payload.outcome !== 'known' && index > view.entryIndex)
     .map(({ event }) => event.payload);
+}
+
+// True when a request key of one slot is known for a second time since the entry into the current state (U9). The first known hit
+// is allowed, because its answer or result is already in the propose context. A second known hit on the same key is no progress.
+function repeatedKnownOf(view, slot) {
+  const seen = new Set();
+  for (const { event, index } of view.evidence) {
+    const { payload } = event;
+    if (event.type !== 'evidence.request' || payload.slot !== slot || payload.outcome !== 'known' || index <= view.entryIndex) continue;
+    if (seen.has(payload.key)) return true;
+    seen.add(payload.key);
+  }
+  return false;
 }
 
 // The answers the user gave to requests of one slot since the entry into the current state (U9). Each answer is found through its
@@ -852,8 +869,10 @@ export function createEngine({
     // after a restart they are rebuilt only when the same request repeats and gate 4 finds it known.
     const context = answerContextOf(viewOf(snapshot(), caseId), step.slot);
     for (;;) {
-      const attempts = slotAttemptsOf(viewOf(snapshot(), caseId), step.slot);
-      const stop = slotStopOf(attempts, slotDef.budget.attempts);
+      const view = viewOf(snapshot(), caseId);
+      const attempts = slotAttemptsOf(view, step.slot);
+      // A second known hit on one request is no progress (U9): it stops the slot with the no-progress outcome, read from the record.
+      const stop = slotStopOf(attempts, slotDef.budget.attempts) ?? (repeatedKnownOf(view, step.slot) ? 'no progress' : null);
       if (stop !== null) return slotStopOutcome(caseId, step.slot, attempts, stop);
       // The request carries the slot's schema and criteria (spec 10.2 bullet 7), and the coach once there is one.
       const args = {

@@ -299,6 +299,44 @@ describe('U9 ask_user path: the question goes to the user (spec 9.5, 10.3 bullet
   });
 });
 
+// Known requests and the budget (parent ruling B; U9). A known request spends no budget. The first known hit on a request key is
+// allowed; a second known hit on the same key in the same state entry is no progress, and the slot stops.
+const answerTo = (w, requestId, text) => w.engine.submit({ type: 'answer', caseId: 'c1', actor: USER, payload: { requestId, answer: text } });
+const otherQuestion = () => question({ question: 'Which tab is meant?', request_reason: { criterion_id: 'plan_verifiable', unknown: 'the tab' } });
+
+describe('U9 known requests: no budget is spent (spec 10.3 bullet 11; parent ruling B)', () => {
+  it('a known question spends no question budget, so the next new question is still asked', (t) => {
+    const w = world(t, { replies: [question(), question(), otherQuestion(), PASSING] });
+    w.fill();
+    const result = answerTo(w, 'req-1', 'The page is /about.');
+    assert.equal(result.ok, true);
+    assert.equal(result.outcome.status, 'waiting');
+    // The known repeat is a record too, so it takes req-2; the new question is req-3. Nothing was refused for the budget.
+    assert.equal(result.outcome.requestId, 'req-3', 'the known repeat spent nothing, so the second question is asked');
+    assert.deepEqual(requestsOf(w.record).map((r) => r.outcome), ['waiting', 'known', 'waiting']);
+    assert.equal(w.proposeArgs.length, 3);
+  });
+});
+
+describe('U9 known requests: the first known hit is allowed, the second stops the slot (parent ruling B)', () => {
+  it('the first known hit on a question goes to the propose role; its second known hit stops the slot as no progress', (t) => {
+    const w = world(t, { replies: [question(), question(), question(), PASSING] });
+    w.fill();
+    const result = answerTo(w, 'req-1', 'The page is /about.');
+    assert.deepEqual(result.outcome, {
+      status: 'blocked',
+      caseId: 'c1',
+      reason: 'slot no progress: plan',
+      slot: 'plan',
+      bestAttempt: null,
+      criteriaThatFailed: [],
+    });
+    assert.deepEqual(requestsOf(w.record).map((r) => r.outcome), ['waiting', 'known', 'known']);
+    assert.equal(w.proposeArgs.length, 3, 'the first known hit led to a third propose call; no fourth follows the stop');
+    assert.equal(countOf(w.record, 'evidence.plan'), 0);
+  });
+});
+
 describe('U9 request reason: a criterion outside the slot is refused at gate 3, not thrown (spec 10.3 bullet 14; U9)', () => {
   it('a question naming a criterion the slot does not have is refused at gate 3 and coached, and the fill goes on', (t) => {
     const outside = question({ request_reason: { criterion_id: 'no_such_criterion', unknown: 'the page name' } });
