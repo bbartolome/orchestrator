@@ -131,14 +131,14 @@ stateDiagram-v2
   Define --> Plan : requirements approved
   Plan --> Execute : plan approved
   Execute --> Plan : task case escalated or failed
-  Execute --> Verify : all task cases resolved
+  Execute --> Verify : all task cases closed as Resolved
   Verify --> Plan : a criterion has no evidence
   Verify --> Closed : the user accepts the outcome
   Intake --> Closed : rejected or duplicate
   Closed --> [*]
 ```
 
-When a task case is open, the change case is blocked. A result removes the block.
+When a task case is open, the change case is blocked. A result removes the block. A task case that closes as Split or Abandoned does not count as resolved.
 
 ### 5.2 Task case
 
@@ -153,6 +153,10 @@ stateDiagram-v2
   Understand --> Closed : escalated
   SelfCheck --> Closed : no retries left, escalated
   Implement --> Closed : change outside the scope, escalated
+  Understand --> Closed : split or abandoned
+  Implement --> Closed : split or abandoned
+  SelfCheck --> Closed : split or abandoned
+  Integrate --> Closed : split or abandoned
   Closed --> [*]
 ```
 
@@ -373,7 +377,9 @@ flowchart LR
 | Trigger a mandatory task | Policy rule | "A change to a migration file needs a rollback." |
 | Find a contradiction | OWL reasoner | "This proposal changes a forbidden file." |
 | Entry guard, exit guard, closure | Closed check | "Each acceptance criterion has evidence." |
-| Priority, retries, time limits | Engine | "Ask the user before the next retry." |
+| Priority, retries, time limits | Engine | "Escalate to the user when retries are used up." |
+
+The retry bound is an engine setting, with the default 2.
 
 ### 8.2 Refinements to the ontology
 
@@ -673,6 +679,8 @@ The properties of a slot criterion:
 - The gauge must quote the text of the answer that supports its verdict. If it cannot quote, the verdict is Not sure.
 - The engine fills the coach prompt from the verdict. The gauge does not write the coaching.
 
+A lower priority number means a higher priority. Code criteria rank above gauge criteria.
+
 ### 9.4 The loop for one slot
 
 ```mermaid
@@ -817,7 +825,7 @@ The word "must" shows a requirement. The word "can" shows an option.
 
 ### 10.2 Rules and roles
 
-- The rules must calculate the legal steps from the case state, the last event and the inferred facts.
+- The rules must calculate the legal steps from the case state and the facts inferred from the events.
 - The same state and the same event must always give the same steps.
 - When only one step is legal, the system must not call a model.
 - When more than one step is legal, a fixed priority must select the step. The triage role must select only when the priority gives a tie.

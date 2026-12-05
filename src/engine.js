@@ -53,9 +53,9 @@
 // (f) The coach text of a failed attempt is not stored (U8). After a restart, the first propose call for the slot has no
 //     coach. The attempt count and the stop are durable: they are read from evidence.slot_attempt. A fix is a later unit.
 //     A waiting question drops the attempt coach in the same way: the Answer starts a fill with no coach (U9; parent ruling 2).
-// (g) U9 request limits. The gate 4 search reads the case file only: the code graph is not built (U12), so every gate 4
-//     result has the graph half as not_built. The read-only tool allowlist is empty, so every tool request is refused at gate 1
-//     until U12. Gate 3 checks that the criterion belongs to the slot, not that it is open (per-criterion verdicts are not
+// (g) U9 request limits. The gate 4 search reads the case file, then the code graph port (U12). The graph half is wired: a missing
+//     graph port gives not_built, and a graph miss passes to gate 5. The read-only tool allowlist is the six graph tools (U12).
+//     Gate 3 checks that the criterion belongs to the slot, not that it is open (per-criterion verdicts are not
 //     recorded). The results of a fill (known and sent tool results) are not persisted: after a restart they come back only when
 //     a request repeats and gate 4 finds it known. A question's "one question" check is a heuristic (one line, one question mark).
 //     A known request spends no budget. A second known hit on one request key in the same state entry stops the slot as no
@@ -97,12 +97,14 @@
 // (s) A budget refusal of an interpret question writes an evidence.request with outcome refused, empty gates and the budget reason
 //     in refusal, with its request id, so each request is on the record (spec 10.3; parent ruling 2). The question is not asked. The
 //     refused request counts in the budget as every refused request does (requestsOf); the budget is used up, so no outcome changes.
+// (t) The ask_user graph half has no criterion rows: no criterion has a subject field in the case state (spec 10.3 bullet 15). The
+//     graph half of ask_user is therefore a pass on every miss until rows exist. Labelled (t): (l) to (s) are taken above.
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { applyEvent, blockReason, checkEvent, foldCase } from './case-state.js';
 import { legalSteps, selectStep } from './legal-steps.js';
 import { NECESSITY_CRITERION, NOT_SURE_COACH, REQUEST_REFUSED_COACH, getSlotDefinitions, readEnvelope } from './slot-contracts.js';
-import { READ_ONLY_TOOLS, requestKey, runGates } from './request-gates.js';
+import { GRAPH_TOOLS, READ_ONLY_TOOLS, requestKey, runGates } from './request-gates.js';
 import { checkPlanFilesInGraph, checkPlanCriteriaCovered, checkPlanNoCycles, fillCoachText } from './code-criteria.js';
 import { VERDICTS, answerStringsOf, checkModelsDiffer, gaugeProblem, readGaugeVerdict } from './gauge.js';
 import { NO_ACTION_TEXT, QUESTION_TEXT, REASON_TEXT, closedEventsFor, decide, parseInterpretation } from './interpret.js';
@@ -204,7 +206,7 @@ const REQUEST_OUTCOMES = Object.freeze(['refused', 'known', 'sent', 'waiting']);
 const GATE_RESULTS = Object.freeze(['pass', 'refuse', 'known', 'not_built']);
 const present = (p, key) => Object.hasOwn(p, key) && p[key] !== undefined;
 
-// The gates in run order. Gate 4 may report not_built for the graph half, which is U12's and is not a refusal.
+// The gates in run order. Gate 4 may report not_built when no graph port is configured (U12). That is not a refusal.
 function gatesProblem(gates) {
   if (!Array.isArray(gates) || gates.length === 0) return 'gates must be a non-empty array';
   const last = gates.length - 1;
@@ -414,6 +416,17 @@ function callPort(ports, role, method, arg) {
   const port = ports?.[role];
   if (!port || typeof port[method] !== 'function') throw new TypeError(`port ${role}.${method} is missing`);
   return port[method](arg);
+}
+
+// A result of the graph port query (U12; spec 10.3 bullets 15 and 17). Three typed statuses are accepted. An answer must carry an
+// items array. Any other result throws TypeError before it is used or recorded.
+const GRAPH_STATUSES = Object.freeze(['answered', 'not_built', 'rejected']);
+function checkedGraphResult(result) {
+  if (!isPlainObject(result) || !GRAPH_STATUSES.includes(result.status)) {
+    throw new TypeError('graph port query must return a result with a known status');
+  }
+  if (result.status === 'answered' && !Array.isArray(result.items)) throw new TypeError('graph port answered without an items array');
+  return result;
 }
 
 function commandActorProblem(actor) {
@@ -637,8 +650,8 @@ export function createEngine({
   newCaseId = () => crypto.randomUUID(),
   // The id of each request record (U9). Tests inject fixed ids; the answer refers to the request by this id.
   newRequestId = () => crypto.randomUUID(),
-  // The read-only tools the propose role may call (U9). The default is empty until U12, so every tool request is refused at gate 1.
-  // A test passes a list to exercise the call path with a fake tool port.
+  // The read-only tools the propose role may call (U9). The default is the six graph tools (U12). A test passes a list to exercise
+  // the call path with a fake tool port.
   readOnlyTools = READ_ONLY_TOOLS,
   // Test seam. The real rules never return two steps of the top rank, so a tie needs this.
   legalStepsOf = legalSteps,
@@ -1032,9 +1045,12 @@ export function createEngine({
     ? { unknown: envelope.request_reason.unknown, question: envelope.question }
     : { unknown: envelope.request_reason.unknown, tool: envelope.tool, arguments: envelope.arguments });
 
+  // The graph port is configured when it has a query function (U12). hasFile alone does not answer a request.
+  const graphConfigured = () => typeof ports?.graph?.query === 'function';
+
   // Examines one request (U9; spec 9.5, 9.6, 10.3 bullets 14 to 18). Gates 1 to 4 run in runGates. Gate 5 is the necessity call:
   // judgeGauge with the fixed NECESSITY_CRITERION, where only a Yes passes (spec 10.3 bullet 16). A request that passes runs its
-  // call: a tool call, with the fake or real tool port. Every request is recorded with its gate results. The one exception is
+  // call: a tool call, with the fake or real tool port, or a graph tool with the graph port (U12). Every request is recorded with its gate results. The one exception is
   // a configuration block: a request that reaches gate 5 with no gauge port is blocked with no record and no call, as a slot
   // with gauge criteria is blocked without the gauge port (U7).
   // Returns { status: 'refused', reason, used, limit } | { status: 'known', known } | { status: 'sent', tool_result } |
@@ -1048,7 +1064,16 @@ export function createEngine({
     const used = requestsOf(view, slot, envelope.kind).length +
       (envelope.kind === 'ask_user' ? requestsOf(view, slot, 'interpret').length : 0);
     const limit = slotDef.budget[envelope.kind === 'ask_user' ? 'user_questions' : 'tool_requests'];
-    const ran = runGates({ request: envelope, slotDef, view, used, allowlist: readOnlyTools });
+    // The graph half of gate 4 (U12). With no graph query the half is not_built, so graphQuery stays undefined.
+    let graphQuery;
+    if (graphConfigured() && envelope.kind === 'tool_request' && GRAPH_TOOLS.includes(envelope.tool)) {
+      graphQuery = (req) => checkedGraphResult(ports.graph.query(caseId, req.tool, structuredClone(req.arguments)));
+    } else if (graphConfigured()) {
+      // U12 limit: no criterion has a subject field in the case state, so the ask_user graph half has no rows yet (spec 10.3
+      // bullet 15). A non-graph tool has no graph query either. The gate then passes on the miss.
+      graphQuery = () => ({ status: 'not_built', query: envelope.kind, reason: 'no graph query applies to this request' });
+    }
+    const ran = runGates({ request: envelope, slotDef, view, used, allowlist: readOnlyTools, graphQuery });
     const gates = [...ran.gates];
     const writeRecord = (outcome, extra) => {
       const requestId = newRequestId();
@@ -1086,6 +1111,14 @@ export function createEngine({
     if (envelope.kind === 'ask_user') {
       const requestId = writeRecord('waiting', {});
       return { status: 'waiting', requestId };
+    }
+    // A graph tool is answered by the graph port, not the tool port (U12; spec 10.3 bullet 17). Gate 1 has already checked that the
+    // tool is on the allowlist. With no graph query the call is blocked with no record, as with the gauge port above.
+    if (GRAPH_TOOLS.includes(envelope.tool)) {
+      if (!graphConfigured()) return { status: 'blocked', reason: 'graph port not configured: the tool needs the code graph (U12)' };
+      const graphResult = checkedGraphResult(ports.graph.query(caseId, envelope.tool, structuredClone(envelope.arguments)));
+      writeRecord('sent', { tool_result: graphResult });
+      return { status: 'sent', tool_result: graphResult };
     }
     // The tool call. The port returns the result as data; the result is stored with the record, so a repeat is known (gate 4).
     const toolResult = callPort(ports, 'tool', 'call', { caseId, tool: envelope.tool, arguments: structuredClone(envelope.arguments) });

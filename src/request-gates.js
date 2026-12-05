@@ -4,13 +4,20 @@
 // Each gate returns { gate, result, detail }. A run stops at the first refusal or at a known result.
 //
 // LIMITS (owned by a later unit; neither is changed here):
-// (a) Gate 4 searches the case file only. The code graph is not built (U12), so the graph half is reported as not_built.
+// (a) Gate 4 searches the case file, then the code graph port (U12). The graph half is wired: Precedent and Constraint answer
+//     not_built, which is a pass here, and a missing port gives gate 4 not_built.
 // (b) Gate 3 checks that the named criterion belongs to the slot. It does not check that the criterion is open, because
 //     per-criterion verdicts are not recorded: an attempt records only its failed list, which may be partial (U8).
 
-// The read-only tools the propose role may call (spec 9.7, 10.3 bullet 17). Empty until U12 names the graph tools, so every
-// tool request is refused at gate 1 until then. Data, not code: a later unit extends it.
-export const READ_ONLY_TOOLS = Object.freeze([]);
+// The six graph tools (spec 10.5 bullet 3). A graph tool's stored result is a record only and is never known on a repeat: the
+// graph is asked live each time (Navigator batch 4, option B).
+export const GRAPH_TOOLS = Object.freeze([
+  'graph_locate', 'graph_impact', 'graph_verify', 'graph_precedent', 'graph_constraint', 'graph_risk',
+]);
+
+// The read-only tools the propose role may call (spec 9.7, 10.3 bullet 17). It is the graph tools and no other tool. Data, not
+// code: gate 1 refuses any tool not on it.
+export const READ_ONLY_TOOLS = GRAPH_TOOLS;
 
 // Deterministic JSON with sorted keys. An undefined object value is skipped, as JSON.stringify skips it.
 export function canonicalJson(value) {
@@ -70,14 +77,16 @@ function gate3(request, slotDef) {
 
 // Gate 4: code. Is the result already known? A question is known when an answer with the same key is in the case file. A tool
 // request is known when a sent request with the same key holds its result. The whole case file is searched, not only the
-// entries since the state entry. A refused or waiting request is never known.
-function gate4(request, key, view) {
+// entries since the state entry. A refused or waiting request is never known. A graph tool's stored result is not known (U12, see
+// GRAPH_TOOLS). Then the graph half (U12): an answer of the graph port with items is known; a miss passes to gate 5; no graph port
+// is not_built. The detail never carries the port's reason.
+function gate4(request, key, view, graphQuery) {
   if (request.kind === 'ask_user') {
     const answer = view.evidence.filter(({ event }) => event.type === 'evidence.answer' && event.payload.key === key).at(-1);
     if (answer !== undefined) {
       return { gate: gateRecord(4, 'known', 'the answer is in the case file'), known: answer.event.payload.answer };
     }
-  } else {
+  } else if (!GRAPH_TOOLS.includes(request.tool)) {
     const prior = view.evidence
       .filter(({ event }) => event.type === 'evidence.request' && event.payload.key === key && event.payload.outcome === 'sent')
       .at(-1);
@@ -85,14 +94,22 @@ function gate4(request, key, view) {
       return { gate: gateRecord(4, 'known', 'the result of this call is in the case file'), known: prior.event.payload.tool_result };
     }
   }
-  return { gate: gateRecord(4, 'not_built', 'no known result in the case file; the code graph is not built (U12)') };
+  if (graphQuery === undefined) return { gate: gateRecord(4, 'not_built', 'the code graph port is not configured') };
+  const r = graphQuery(request);
+  // A rejected request is refused here, before gate 5 (code decides permission, spec 9.6): no gauge call is made for it.
+  if (r.status === 'rejected') return { gate: gateRecord(4, 'refuse', 'the code graph refuses the arguments of this request') };
+  if (r.status === 'answered' && Array.isArray(r.items) && r.items.length > 0) {
+    return { gate: gateRecord(4, 'known', 'the code graph answers this request'), known: r };
+  }
+  return { gate: gateRecord(4, 'pass', 'the code graph has no answer for this request') };
 }
 
 // Runs gates 1 to 4 in order. The result gives the gate records, the request key, and an outcome: refused (stopped at a refusing
 // gate), known (stopped at gate 4, with the known value), or proceed (gates 1 to 4 pass with no known result; the engine runs gate 5).
 // slotDef is the slot definition. view.evidence is a list of { event, index } of the whole case. used counts the requests of this
-// kind since the state entry, refused ones included.
-export function runGates({ request, slotDef, view, used, allowlist = READ_ONLY_TOOLS }) {
+// kind since the state entry, refused ones included. graphQuery(request) is the engine's graph half of gate 4 (U12); undefined
+// means no graph port is configured.
+export function runGates({ request, slotDef, view, used, allowlist = READ_ONLY_TOOLS, graphQuery }) {
   const key = requestKey(request);
   const limit = slotDef.budget[request.kind === 'ask_user' ? 'user_questions' : 'tool_requests'];
   const gates = [];
@@ -101,8 +118,9 @@ export function runGates({ request, slotDef, view, used, allowlist = READ_ONLY_T
     gates.push(g);
     if (g.result === 'refuse') return { gates, outcome: 'refused', key };
   }
-  const four = gate4(request, key, view);
+  const four = gate4(request, key, view, graphQuery);
   gates.push(four.gate);
+  if (four.gate.result === 'refuse') return { gates, outcome: 'refused', key };
   if (four.gate.result === 'known') return { gates, outcome: 'known', key, known: four.known };
   return { gates, outcome: 'proceed', key };
 }

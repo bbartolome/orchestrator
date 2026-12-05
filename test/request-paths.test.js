@@ -137,7 +137,7 @@ describe('U9 tool request path: a necessary call, a known repeat and the gauge (
     assert.equal(req.outcome, 'sent');
     assert.deepEqual(req.tool_result, { hits: ['page.js'] });
     assert.deepEqual(req.gates.map((g) => [g.gate, g.result]), [[1, 'pass'], [2, 'pass'], [3, 'pass'], [4, 'not_built'], [5, 'pass']]);
-    assert.equal(req.gates[3].detail, 'no known result in the case file; the code graph is not built (U12)');
+    assert.equal(req.gates[3].detail, 'the code graph port is not configured');
   });
 
   it('the necessity call is a triage model call, recorded with the fixed criterion id; the request spends no slot attempt (spec 10.2 bullet 12)', (t) => {

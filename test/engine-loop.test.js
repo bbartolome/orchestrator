@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CODE_WORK_MAX_ATTEMPTS, INTEGRATE_MAX_ATTEMPTS, createEngine, evidenceProblem } from '../src/engine.js';
+import { CODE_WORK_MAX_ATTEMPTS, INTEGRATE_MAX_ATTEMPTS, SELF_CHECK_MAX_RETRIES, createEngine, evidenceProblem } from '../src/engine.js';
 import { openEventRecord } from '../src/event-record.js';
 import { answerStringsOf } from '../src/gauge.js';
 import { getSlotDefinitions } from '../src/slot-contracts.js';
@@ -174,6 +174,15 @@ describe('engine loop: retries, the Integrate cap and the step budget (spec 9.4,
     assert.deepEqual(result.outcome, { status: 'closed', caseId: 'k1', reason: 'Escalated' });
     assert.equal(countOf(record, 'k1', 'evidence.self_check'), 3);
     assert.equal(countOf(record, 'k1', 'task.check_failed'), 2);
+    assert.equal(countOf(record, 'k1', 'task.retries_exhausted'), 1);
+  });
+
+  it('retries: the retry bound is an engine setting with the default 2, and the exhausted path closes Escalated (spec 8.1 table, owner-confirmed 2026-12-05)', (t) => {
+    assert.equal(SELF_CHECK_MAX_RETRIES, 2, 'the default bound is 2');
+    const { record, engine } = setup(t, { portOptions: { selfCheckPasses: false } });
+    seed(record, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
+    const result = engine.submit(cmd('task.scope_recorded', 'k1', PROPOSE));
+    assert.deepEqual(result.outcome, { status: 'closed', caseId: 'k1', reason: 'Escalated' });
     assert.equal(countOf(record, 'k1', 'task.retries_exhausted'), 1);
   });
 
