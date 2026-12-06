@@ -149,7 +149,7 @@ import {
   SESSION_ATTACHED,
   SESSION_DETACHED,
   bindingOf,
-  changesSince,
+  changesWithChildren,
   detachBoundary,
   isSessionCaseId,
   sessionCaseId,
@@ -1090,11 +1090,12 @@ export function createEngine({
     return null;
   }
 
-  // The child task cases whose parent is this case, each with its view.
+  // The child task cases whose parent is this case, each with its view. Direct children only: a task case is parented only by a change case
+  // (releaseWorkItem), so there are no grandchildren. A session or settings stream is never a child (U24, parent condition 2).
   function childViews(snap, caseId) {
     const views = [];
     for (const [id, entries] of snap.byCase) {
-      if (id === caseId) continue;
+      if (id === caseId || isSessionCaseId(id) || isSettingsCaseId(id)) continue;
       const first = entries.find(({ event }) => isTransition(event.type));
       if (first === undefined || kindOf(first.event.type) !== 'task') continue;
       const view = viewOf(snap, id);
@@ -2467,15 +2468,19 @@ export function createEngine({
   // step. The next step is the one the rules select now. Nothing is run: attach is a read of the rules (Navigator ruling, attach option A).
   function attachView(snap, caseId) {
     const view = viewOf(snap, caseId);
-    const children = childViews(snap, caseId).map((c) => ({ caseId: c.caseId, state: c.state.state }));
+    const childCases = childViews(snap, caseId);
+    const children = childCases.map((c) => ({ caseId: c.caseId, state: c.state.state }));
     const sel = selectStep(legalStepsOf(view.state, view.lastEvent, view.facts));
     const nextStep = sel.outcome === 'step' ? { outcome: 'step', step: sel.step }
       : sel.outcome === 'tie' ? { outcome: 'tie', steps: sel.steps } : { outcome: 'none' };
     const justification = justificationOf(snap, caseId);
+    // The changes list: the change case and its child task cases, cut at the change case's cursor (U24; spec 7.6; parent condition 1).
     const boundary = detachBoundary(snap.all.map((event, index) => ({ event, index })), caseId);
+    const parts = [caseId, ...childCases.map((c) => c.caseId)]
+      .map((id) => ({ caseId: id, entries: snap.byCase.get(id) ?? [] }));
     return {
       summary: { ...summaryOf(view, children), justification },
-      changes: changesSince(snap.byCase.get(caseId) ?? [], boundary),
+      changes: changesWithChildren(parts, boundary),
       nextStep,
     };
   }
