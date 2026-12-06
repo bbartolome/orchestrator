@@ -160,6 +160,7 @@ import {
 import { checkNames, isSettingsCaseId, repositoryIdProblem, settingsCaseId, validateSetting } from './profiles.js';
 import { ONTOLOGY_VERSION } from './ontology.js';
 import { POLICY_VERSION } from './policy-rules.js';
+import { noBlockerOpen } from './closed-checks.js';
 
 // The limit on code work in Integrate, counted from each entry into Integrate. A placeholder; U8 keeps it.
 export const INTEGRATE_MAX_ATTEMPTS = 3;
@@ -1104,13 +1105,10 @@ export function createEngine({
     return views;
   }
 
+  // Fact blockerOpen (spec 10.6 bullet 10, line 891): true while a blocker is open. It calls the closed check noBlockerOpen
+  // (src/closed-checks.js), which is the one copy of the fold.
   function blockerOpen(evidence) {
-    const open = new Set();
-    for (const { event } of evidence) {
-      if (event.type === 'evidence.blocker') open.add(event.payload.findingId);
-      else if (event.type === 'evidence.blocker_cleared') open.delete(event.payload.findingId);
-    }
-    return open.size > 0;
+    return !noBlockerOpen({ evidence }).ok;
   }
 
   // Facts for a case that has entered its current state. Keys that are absent at entry are omitted.
