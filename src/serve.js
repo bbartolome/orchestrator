@@ -262,7 +262,7 @@ function run(argv) {
   });
   server.listen(options.port, HOST, () => {
     process.stdout.write(`listening on ${server.address().port}\n`);
-    process.stderr.write('no ports are configured: a call that needs a model or tool port answers 503\n');
+    process.stderr.write('no ports are configured: the engine has no model or tool port, so a call that needs one cannot run\n');
   });
   const stop = () => {
     server.close();

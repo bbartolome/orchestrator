@@ -62,7 +62,7 @@ A local model call does not need the setting.
 | `--repository-id <id>` | The repository served. Not empty, no colon, no whitespace. Required. |
 | `--port <n>` | Default 8080. `0` picks a free port and prints it. |
 
-The server prints `listening on <port>`. It has no model or tool ports. After a cloud egress setting is posted, a call that needs a port answers 503. A request needs no `Origin` header, a `Host` of `127.0.0.1` or `localhost`, and a `POST` body that is `application/json` of at most 1048576 bytes.
+The server prints `listening on <port>`. It has no model or tool ports. After a cloud egress setting is posted, a call that needs a port answers 503. A request must have no `Origin` header and a `Host` of `127.0.0.1` or `localhost`. A `POST` body must be `application/json` of at most 1048576 bytes.
 
 | Method | Path | Body | Engine call | 200 body |
 |---|---|---|---|---|

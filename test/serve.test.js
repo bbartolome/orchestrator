@@ -262,11 +262,12 @@ describe('U27 routes (spec section 3)', () => {
       const get = await call(port, 'GET', '/submit');
       assert.equal(get.status, 405);
       assert.equal(get.headers.allow, 'POST');
-      assert.equal(parsed(get).error, 'MethodNotAllowed');
+      assert.deepEqual(parsed(get), { ok: false, error: 'MethodNotAllowed', message: 'this path takes POST' });
 
       const post = await call(port, 'POST', '/health', { body: {} });
       assert.equal(post.status, 405);
       assert.equal(post.headers.allow, 'GET');
+      assert.deepEqual(parsed(post), { ok: false, error: 'MethodNotAllowed', message: 'this path takes GET' });
 
       const postText = await call(port, 'POST', '/cases.txt', { body: {} });
       assert.equal(postText.status, 405);
@@ -374,6 +375,16 @@ describe('U27 status table (spec section 4)', () => {
   it('409 on a real engine: a settings command for another repository is refused (D-8)', async () => {
     await withServer(realEngine(), async (port) => {
       const res = await call(port, 'POST', '/settings/repository', { body: { actor: USER, repositoryId: 'other' } });
+      assert.equal(res.status, 409);
+      assert.equal(parsed(res).reason, "repositoryId is not this engine's repository");
+    });
+  });
+
+  it('409 on a real engine: a settings command with no repositoryId is passed on and refused (D-8)', async () => {
+    await withServer(realEngine(), async (port) => {
+      const res = await call(port, 'POST', '/settings/repository', {
+        body: { actor: USER, profile: 'cloud', setting: { cloud: [] } },
+      });
       assert.equal(res.status, 409);
       assert.equal(parsed(res).reason, "repositoryId is not this engine's repository");
     });
@@ -671,6 +682,16 @@ describe('U27 spawned process (spec section 7 check 8)', () => {
       running.child.kill('SIGTERM');
       assert.equal(await running.exited, 0);
       assert.match(running.stderr(), /no ports are configured/);
+    } finally {
+      if (running.child.exitCode === null) running.child.kill('SIGKILL');
+    }
+  });
+
+  it('exits 0 on SIGINT as well as SIGTERM', async () => {
+    const running = await startServe(['--store', tempDir(), '--repository-id', REPO, '--port', '0']);
+    try {
+      running.child.kill('SIGINT');
+      assert.equal(await running.exited, 0);
     } finally {
       if (running.child.exitCode === null) running.child.kill('SIGKILL');
     }
