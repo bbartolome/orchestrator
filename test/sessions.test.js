@@ -5,6 +5,7 @@ import {
   SESSION_DETACHED,
   bindingOf,
   changesSince,
+  changesWithChildren,
   detachBoundary,
   isSessionCaseId,
   sessionCaseId,
@@ -135,6 +136,56 @@ describe('U20 changes since the last session (spec 7.6; Navigator changes-since 
   it('the result is frozen, so a caller cannot change what was read', () => {
     const result = changesSince([], null);
     assert.equal(Object.isFrozen(result), true);
+  });
+});
+
+describe('U24 changes with child task cases (spec 7.6; Navigator plan step S3, option B; parent conditions 1 and 3)', () => {
+  // Entries are { index, event } of the record. The change case c1 has events at 0 and 3; child t1 at 1 and 4; child t2 at 2 and 5.
+  const at = (index, caseId, seq, type) => ({ index, event: { caseId, type, seq, actor: USER } });
+  const parts = [
+    { caseId: 'c1', entries: [at(0, 'c1', 1, 'change.created'), at(3, 'c1', 2, 'change.plan_approved')] },
+    { caseId: 't1', entries: [at(1, 't1', 1, 'task.created'), at(4, 't1', 2, 'evidence.block')] },
+    { caseId: 't2', entries: [at(2, 't2', 1, 'task.created'), at(5, 't2', 2, 'evidence.block')] },
+  ];
+  const listed = (result) => result.events.map(({ caseId, recordIndex, type }) => [caseId, recordIndex, type]);
+
+  it('merges the change case and its child task cases in global record order, each entry with its caseId', () => {
+    const result = changesWithChildren(parts, null);
+    assert.equal(result.bounded, false);
+    assert.equal(result.since, null);
+    assert.deepEqual(listed(result), [
+      ['c1', 0, 'change.created'],
+      ['t1', 1, 'task.created'],
+      ['t2', 2, 'task.created'],
+      ['c1', 3, 'change.plan_approved'],
+      ['t1', 4, 'evidence.block'],
+      ['t2', 5, 'evidence.block'],
+    ]);
+  });
+
+  it('the cursor is the change case\'s: a child event at or before the boundary is not listed, one after it is', () => {
+    const result = changesWithChildren(parts, 2);
+    assert.equal(result.bounded, true);
+    assert.equal(result.since, 2);
+    assert.deepEqual(listed(result), [
+      ['c1', 3, 'change.plan_approved'],
+      ['t1', 4, 'evidence.block'],
+      ['t2', 5, 'evidence.block'],
+    ]);
+  });
+
+  it('a child task case whose events are all at or before the boundary adds nothing, and the result is still bounded', () => {
+    const result = changesWithChildren(parts, 5);
+    assert.equal(result.bounded, true);
+    assert.deepEqual(listed(result), []);
+  });
+
+  it('for one case with no children, the events are those of changesSince, with the caseId added', () => {
+    const one = [parts[0]];
+    assert.deepEqual(
+      changesWithChildren(one, 0).events,
+      changesSince(one[0].entries, 0).events.map((e) => ({ ...e, caseId: 'c1' })),
+    );
   });
 });
 

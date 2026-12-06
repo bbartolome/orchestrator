@@ -7,6 +7,7 @@ import {
   applyEvent,
   blockReason,
   checkEvent,
+  evidenceBlockJustification,
   foldCase,
   legalSteps,
 } from '../src/case-state.js';
@@ -868,5 +869,21 @@ describe('12 decision 3 (purity): the module has no import, clock, random, proce
   it('src/case-state.js has no static or dynamic import, Date, Math.random, process, fetch or require', () => {
     const source = readFileSync(new URL('../src/case-state.js', import.meta.url), 'utf8');
     assert.doesNotMatch(source, IMPURE);
+  });
+});
+
+describe('U23 evidenceBlockJustification: the object of the case\'s own last evidence.block (spec 10.8 bullet 3)', () => {
+  const block = { type: 'evidence.block', payload: { kind: 'tool_block', reason: 'graph port not configured', refs: ['e1', 'e2'] } };
+
+  it('returns exactly {kind, caseId, reason, refs}, with refs copied', () => {
+    const justification = evidenceBlockJustification('c1', block);
+    assert.deepEqual(justification, { kind: 'tool_block', caseId: 'c1', reason: 'graph port not configured', refs: ['e1', 'e2'] });
+    assert.deepEqual(Object.keys(justification), ['kind', 'caseId', 'reason', 'refs']);
+    assert.notEqual(justification.refs, block.payload.refs, 'refs is a copy');
+  });
+
+  it('is null when the last event is not a block, and when the case has no events', () => {
+    assert.equal(evidenceBlockJustification('c1', { type: 'evidence.attempt', payload: {} }), null);
+    assert.equal(evidenceBlockJustification('c1', undefined), null);
   });
 });

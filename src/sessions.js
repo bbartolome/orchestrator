@@ -13,6 +13,8 @@
 // CHANGES SINCE THE LAST SESSION (spec 7.6; Navigator ruling, changes-since option B). The boundary is the global record index of the last
 // session.detached that names the case, in any session stream. An attach with no detach is not a boundary. With no boundary, every event of
 // the case is listed and the result says bounded false (parent condition 1). The global index is the append order of the record, not a clock.
+// U24: the list also holds the events of the change case's direct child task cases, merged in record order and cut at the same boundary
+// (changesWithChildren). A child task case has no cursor of its own: the cursor is the change case's.
 //
 // LIMITS (each is owned by a later unit or is a recorded limit):
 // (1) The summary carries the state, the closure reason, the open child count and the child states. It does not carry slot contents; the
@@ -108,6 +110,25 @@ export function changesSince(caseEntries, boundary) {
       type: event.type,
       actor: Object.freeze({ ...event.actor }),
     })),
+  });
+}
+
+// The changes list of a change case with its child task cases (U24; spec 7.6; Navigator plan step S3, option B). parts holds one entry per
+// case, { caseId, entries }, where entries are { event, index } of that case's events in append order. The first part is the change case;
+// the others are its direct child task cases, and only those (the engine chooses them). THE CURSOR (parent condition 1): a session detaches
+// only from the change case, so a child task case has no cursor of its own. Every part is cut at the same boundary, the boundary of the change
+// case: the last session.detached that names it, by global record index. A child event at or before that index is not listed; one after it is.
+// Each listed event carries its caseId. The events are merged in global record order (the record index), so events of two children interleave
+// by their index. A case that is not in parts is never listed.
+export function changesWithChildren(parts, boundary) {
+  const merged = parts
+    .flatMap(({ caseId, entries }) => changesSince(entries, boundary).events.map((event) => ({ ...event, caseId })))
+    .sort((a, b) => a.recordIndex - b.recordIndex);
+  const bounded = boundary !== null;
+  return Object.freeze({
+    bounded,
+    since: bounded ? boundary : null,
+    events: Object.freeze(merged.map((event) => Object.freeze(event))),
   });
 }
 

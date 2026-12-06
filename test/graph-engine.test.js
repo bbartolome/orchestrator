@@ -167,7 +167,7 @@ describe('U12 graph port: no graph query (spec 10.3 bullet 17; U12)', () => {
     assert.equal(w.toolCalls.length, 0, 'no call');
     // The command itself is recorded first; then the propose call's record (U18), then the gate 5 gauge call, which runs before the block.
     const added = w.record.byCase('c1').slice(before).map((e) => e.type);
-    assert.deepEqual(added, ['change.requirements_approved', 'evidence.model_call', 'evidence.model_call']);
+    assert.deepEqual(added, ['change.requirements_approved', 'evidence.model_call', 'evidence.model_call', 'evidence.block']);
   });
 });
 

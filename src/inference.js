@@ -1,17 +1,20 @@
 // Inference (U13). Implements spec.md 8.1 (OWL stage), 8.3 (trust class evidence), 8.6 (consistency by contradiction) and 10.6.
 // Pure: no I/O, no clock, no model call. No randomness. Input is facts, evidence, one overlay and the case state; a hint graph is refused.
 //
+// VOCABULARY (U25 Part B, parent ruling): evidence.inference is a code vocabulary entry written by the engine (see src/engine.js). Its payload is exactly { facts, versions }.
+//
 // LIMITS:
 // (1) Only HighImpactFile is evaluated as a candidate class; the other four in src/ontology.js are named, not evaluated.
 // (2) The fanIn limit 40 comes from the spec 8.4 example, not from spec 8.2; the number is in the EquivalentClasses axiom of this ontology version.
 // (3) The consistency scope is supplied by the caller (slice.scope). No U13 source defines InScopeFile or ForbiddenFile membership (spec 8.2 row 5 has no source). With no forbidden list, check returns null, a vacuous pass.
 // (4) overlay, evidence and caseState are validated and not read by any axiom in U13.
-// (5) The ontology version is returned in the justification text; no event records it (spec 10.6 bullet 2 is NOT MET in U13).
+// (5) The ontology version is returned in the justification text. U22 records ONTOLOGY_VERSION on each opening event (src/engine.js,
+//     appendEvent); the per-inference record is a later unit (spec 10.6 bullet 2 is met for the opening event only).
 // (6) Axiom DifferentIndividuals declares WriteRollback and ScopePolicy (U14, spec 8.4). The policy rules are in src/policy-rules.js.
 // (7) candidates() returns HighImpactFile members only; target is validated and not used (no TargetPackage facts).
 
 import { ONTOLOGY, validateOntology } from './ontology.js';
-import { forbiddenMembers } from './policy-rules.js';
+import { POLICY_VERSION, forbiddenMembers } from './policy-rules.js';
 
 const FILE_PREFIX = 'file:';
 const isAbsent = (v) => v === undefined || v === null;
@@ -102,14 +105,19 @@ export function createOntologyPort({ ontology = ONTOLOGY, sliceFor }) {
   const disjoint = ontology.axioms.some(
     (a) => a.type === 'DisjointClasses' && a.classes.includes('InScopeFile') && a.classes.includes('ForbiddenFile'),
   );
+  // The slice of one case and its inference (U25 Part B; spec 10.6 bullet 14). Shared by check and inferFor.
+  const inferSlice = (caseId) => {
+    const slice = sliceFor(caseId);
+    if (isAbsent(slice)) throw new TypeError('no slice for case ' + caseId);
+    const facts = infer({ facts: slice.facts, evidence: slice.evidence, overlay: slice.overlay, caseState: slice.caseState, ontology });
+    return { slice, facts };
+  };
   return Object.freeze({
     // Null when the proposal is consistent. Otherwise one justification for the contradictions, sorted by file and joined with '; '.
     // Synchronous, and it changes neither the slice nor the body.
     check(body, caseId) {
-      const slice = sliceFor(caseId);
-      if (isAbsent(slice)) throw new TypeError('no slice for case ' + caseId);
       // Runs the inference to check the kinds of the slice; its result does not change the check in U13.
-      infer({ facts: slice.facts, evidence: slice.evidence, overlay: slice.overlay, caseState: slice.caseState, ontology });
+      const { slice } = inferSlice(caseId);
       const proposed = proposedFiles(body);
       // The forbidden paths of the case: the membership helper shared with the policy rules (U14, decision a). It reads only scope.forbidden.
       const forbidden = forbiddenMembers(slice.scope ?? {});
@@ -120,6 +128,12 @@ export function createOntologyPort({ ontology = ONTOLOGY, sliceFor }) {
       return clashes
         .map((file) => `ontology ${ontology.version}: ${file} is a ForbiddenFile and an InScopeFile, since the proposal changes it; InScopeFile and ForbiddenFile are disjoint`)
         .join('; ');
+    },
+    // One inference use of one case (U25 Part B; spec 10.6 bullets 4, 5, 8 and 13): the inferred facts and the versions that made them. The engine
+    // writes it as evidence.inference at the plan ontology check. Pure: the same slice and the same versions give the same result.
+    inferFor(caseId) {
+      const { facts } = inferSlice(caseId);
+      return Object.freeze({ facts, versions: Object.freeze({ ontology: ontology.version, policy: POLICY_VERSION }) });
     },
   });
 }

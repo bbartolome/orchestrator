@@ -1,4 +1,4 @@
-// Viewer (U21; spec.md section 4 table row "Read model and viewer"; spec 10.8 bullets 4 and 5). Pure: no I/O, no clock, no model call and no write.
+// Viewer (U21; spec.md section 4 table row "Read model and viewer"; spec 10.8 bullet 4, line 913). Pure: no I/O, no clock, no model call and no write.
 // viewerModel takes the output of the engine's caseViews() and returns plain, frozen data with the pseudo streams removed. renderText turns
 // that data into plain text. The pseudo ids settings:<repositoryId> (U19) and session:<sessionId> (U20) are streams, not cases, so they are
 // dropped at every depth. The engine already leaves them out; this is a second guard, and the tests pin both.
@@ -41,6 +41,29 @@ function requestVerdictText(verdict) {
   return `${verdict.criterionId} ${verdict.verdict ?? 'no verdict'} (${result})`;
 }
 
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isFactReadable = (fact) => isPlainObject(fact)
+  && ['s', 'p', 'o', 'trust', 'justification'].every((key) => typeof fact[key] === 'string');
+
+// The lines of one evidence.inference entry: its versions and fact count, then one line per fact (U25 Part C1; spec 10.8 bullet 4, line 913; the block is part of the event history the viewer must show).
+// The payload is read defensively and only the fields named here are printed.
+function inferenceLines(ev, pad) {
+  const payload = ev.payload;
+  const versions = isPlainObject(payload) ? payload.versions : undefined;
+  if (!isPlainObject(payload) || !Array.isArray(payload.facts) || !isPlainObject(versions)
+    || typeof versions.ontology !== 'string' || typeof versions.policy !== 'string') {
+    return [`${pad}  inference #${ev.recordIndex} payload not readable`];
+  }
+  const { ontology, policy } = versions;
+  const lines = [`${pad}  inference #${ev.recordIndex} ontology ${ontology} policy ${policy}: ${payload.facts.length} fact(s)`];
+  for (const fact of payload.facts) {
+    lines.push(isFactReadable(fact)
+      ? `${pad}    ${fact.s} ${fact.p} ${fact.o} (trust ${fact.trust}): ${fact.justification}`
+      : `${pad}    fact not readable`);
+  }
+  return lines;
+}
+
 function renderNode(node, depth, lines) {
   const pad = '  '.repeat(depth);
   const head = [`${node.kind} ${node.caseId}`, `[${node.state}]`];
@@ -51,6 +74,9 @@ function renderNode(node, depth, lines) {
   lines.push(`${pad}  history (${node.history.length}):`);
   for (const ev of node.history) {
     lines.push(`${pad}    #${ev.recordIndex} seq ${ev.seq} ${ev.type} by ${actorText(ev.actor)}`);
+  }
+  for (const ev of node.history) {
+    if (ev.type === 'evidence.inference') lines.push(...inferenceLines(ev, pad));
   }
   const slots = [...new Set([...node.attempts, ...node.requestVerdicts].map((item) => item.slot))];
   for (const slot of slots) {
@@ -78,7 +104,7 @@ function renderNode(node, depth, lines) {
 }
 
 // The plain-text render of a viewer model. It names each case, its state and its closure, its parent or orphan flag, its history, its
-// attempts grouped by slot with their code verdicts and gauge calls, its unpaired gauge calls and its children.
+// evidence.inference entries (their versions and facts), its attempts grouped by slot with their code verdicts and gauge calls, its unpaired gauge calls and its children.
 export function renderText(model) {
   if (!Array.isArray(model)) throw new TypeError('renderText takes the list of a viewer model');
   if (model.length === 0) return 'No cases.\n';
