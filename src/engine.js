@@ -149,6 +149,8 @@ import {
   summaryOf,
 } from './sessions.js';
 import { checkNames, isSettingsCaseId, repositoryIdProblem, settingsCaseId, validateSetting } from './profiles.js';
+import { ONTOLOGY_VERSION } from './ontology.js';
+import { POLICY_VERSION } from './policy-rules.js';
 
 // The limit on code work in Integrate, counted from each entry into Integrate. A placeholder; U8 keeps it.
 export const INTEGRATE_MAX_ATTEMPTS = 3;
@@ -399,6 +401,10 @@ const rejectionProblem = approvalSlotProblem;
 const outcomeAmendmentProblem = (p) => (Object.keys(p).join(',') === 'text' ? boundedTextProblem(p.text, 'amendment') : 'payload is exactly text at Verify');
 const outcomeRejectionProblem = (p) => (Object.keys(p).length === 0 ? null : 'payload is empty at Verify');
 
+// U22 (spec 10.6 bullet 2): a case records the versions it used. The opening events are change.created and task.created: each is legal only
+// from state None (src/case-state.js), so each opens a case. Each carries the field versions {ontology, policy}, written by the engine.
+const OPENING_TYPES = Object.freeze(['change.created', 'task.created']);
+
 // U14 (spec 10.6 bullet 2): the payload of evidence.rules_versions is exactly the keys ontology and policy, each a non-empty string.
 const RULES_VERSION_KEYS = 'ontology,policy';
 const rulesVersionsProblem = (p) => (Object.keys(p).sort().join(',') === RULES_VERSION_KEYS && nonEmpty(p.ontology) && nonEmpty(p.policy)
@@ -593,6 +599,8 @@ function commandProblem(command) {
   if (!isTransition(command.type)) return 'command type must be a change. or task. event';
   if (!nonEmpty(command.caseId)) return 'caseId must be a non-empty string';
   if (!isPlainObject(command.payload)) return 'payload must be a plain object';
+  // U22: the versions of an opening event are written by the engine only (Navigator Q2, session bb221176178a46aea65e1dc2e5921bbf).
+  if (OPENING_TYPES.includes(command.type) && Object.hasOwn(command.payload, 'versions')) return 'versions are written by the engine only';
   return commandActorProblem(command.actor);
 }
 
@@ -1173,7 +1181,12 @@ export function createEngine({
   // written and returned, so a getter is read once and the scanned data is the written data. A copy that cannot be made, or a secret in it,
   // throws a SecretRefusal, and nothing is stored. A payload that is not a plain object goes to the record unchanged, and the record refuses it.
   function appendEvent(run, caseId, actor, type, payload, requeue = true) {
-    return storeEvent(run, caseId, actor, type, scannedCopy(caseId, type, payload), requeue);
+    // U22 (spec 10.6 bullet 2): every opening event is written with the versions it used, from the constants. This is the one write point
+    // for both opening types, so runSubmit and releaseWorkItem both record them. A key of the caller's is never copied.
+    const stamped = OPENING_TYPES.includes(type) && isPlainObject(payload)
+      ? { ...payload, versions: { ontology: ONTOLOGY_VERSION, policy: POLICY_VERSION } }
+      : payload;
+    return storeEvent(run, caseId, actor, type, scannedCopy(caseId, type, stamped), requeue);
   }
 
   // The copy of a plain-object payload that is scanned and written (U17, decision A). A copy that cannot be made, or a secret in it, throws
@@ -2426,6 +2439,17 @@ export function createEngine({
     return Object.freeze(top.map(freezeNode));
   }
 
+  // The versions one case used (U22; spec 10.6 bullet 2), read from its opening event. Null when the case has no opening event with a versions
+  // field: a case opened before U22, or no case at all. A settings or session stream is not a case, so it throws, as state does.
+  function caseVersions(caseId) {
+    if (isSettingsCaseId(caseId)) throw new SettingsCaseError(caseId);
+    if (isSessionCaseId(caseId)) throw new SessionCaseError(caseId);
+    const opening = record.byCase(caseId).find((ev) => OPENING_TYPES.includes(ev.type));
+    const versions = opening?.payload.versions;
+    if (!isPlainObject(versions) || rulesVersionsProblem(versions) !== null) return null;
+    return Object.freeze({ ontology: versions.ontology, policy: versions.policy });
+  }
+
   // A settings case is not a case (U19, parent condition 5): its state, facts and steps are refused with the named error. A session stream is
   // not a case either (U20): it has no state, no facts, no steps and no resume.
   return Object.freeze({
@@ -2438,6 +2462,7 @@ export function createEngine({
     detachSession,
     sessionCase,
     blockJustification,
+    caseVersions,
     state: (caseId) => {
       if (isSettingsCaseId(caseId)) throw new SettingsCaseError(caseId);
       if (isSessionCaseId(caseId)) throw new SessionCaseError(caseId);
