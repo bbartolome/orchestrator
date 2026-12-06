@@ -18,14 +18,14 @@ The tests are in `test/`. They show how each part works.
 
 | Term | Meaning |
 |---|---|
-| Case | A record of one piece of work. It has a state and an event history. |
+| Case | A record of one piece of work. It has a state, a case file and an event history. |
 | Change case | A case for a change that a user requests. |
 | Task case | A case for one task inside a change case. |
 | Event | One fact that happened to a case. Events are never changed or deleted. |
 | Event record | The file that stores all events. |
-| Session | A link between a coding session and one change case. |
-| Profile | A named set of model roles. The profiles are `cloud`, `local-two`, `local-three` and `mixed`. |
-| Egress setting | A user rule. It says which kinds of content may go to a cloud model. |
+| Session | One conversation between the user, the agent and Orchestrator. A session attaches to at most one change case at a time. |
+| Profile | A named set of model roles. The profiles are `cloud` (the default), `local-two`, `local-three` and `mixed`. |
+| Egress setting | A user setting for each repository. It says which content may go to a cloud model. |
 
 ## Requirements
 
@@ -39,8 +39,6 @@ The tests are in `test/`. They show how each part works.
 | Install dependencies | `npm ci` |
 | Check the syntax of `src/` and `test/` | `npm run build` |
 | Run the tests | `npm test` |
-
-Each unit uses these commands. A unit changes them only when its unit brief says so.
 
 ## Store the events
 
@@ -58,5 +56,4 @@ A local model call does not need the setting.
 
 - [spec.md section 1](spec.md) explains the purpose.
 - [spec.md section 3](spec.md) lists the terms.
-- [spec.md section 10](spec.md) lists the requirements. Each unit states which requirements it meets.
-- Some parts of the design are not yet connected to the engine. The unit records in the project history list them.
+- [spec.md section 10](spec.md) lists the requirements.
