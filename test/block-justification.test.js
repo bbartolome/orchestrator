@@ -8,7 +8,7 @@ import { legalSteps } from '../src/legal-steps.js';
 import { openEventRecord } from '../src/event-record.js';
 import { answerStringsOf } from '../src/gauge.js';
 import { getSlotDefinitions } from '../src/slot-contracts.js';
-import { TEST_REPO } from './egress-helper.js';
+import { TEST_REPO, localEgress, storeEgress } from './egress-helper.js';
 
 // U23 (spec 10.8 bullet 3): every covered block site writes one evidence.block, and engine.blockJustification reads it from the record.
 // Covered sites: slot stop, egress refusal, secret refusal and tool block (the request gate with the graph port missing). The open-child
@@ -126,17 +126,18 @@ function blockOf(record, caseId) {
 }
 
 describe('U23 evidence.block payload: closed shape (spec 10.8 bullet 3; spec 10.7 bullet 6)', () => {
-  it('accepts each of the four kinds, with refs of event ids; tool_block and secret_refusal may have empty refs', () => {
+  it('accepts each of the five kinds, with refs of event ids; tool_block and secret_refusal may have empty refs', () => {
     const valid = [
       { kind: 'slot_stop', reason: 'slot no progress: requirements', refs: ['e1', 'e2'] },
       { kind: 'egress_refusal', reason: 'no_egress_context', refs: ['e3'] },
       { kind: 'secret_refusal', reason: 'secret_in_payload', refs: [] },
       { kind: 'tool_block', reason: 'graph port not configured: the tool needs the code graph (U12)', refs: [] },
+      { kind: 'attempt_cap', reason: 'code work attempts exhausted: Implement', refs: ['e4'] },
     ];
     for (const payload of valid) assert.equal(evidenceProblem('evidence.block', payload), null, JSON.stringify(payload));
   });
 
-  it('refuses a kind outside the four, a missing or extra key, an empty reason, and refs that are not a list of ids', () => {
+  it('refuses a kind outside the five, a missing or extra key, an empty reason, and refs that are not a list of ids', () => {
     const bad = [
       { kind: 'open_child', reason: 'open child case: c2', refs: [] },
       { kind: 'slot_stop', reason: 'slot no progress: requirements' },
@@ -296,5 +297,67 @@ describe('U23 slot_stop, requests exhausted: the refs are the attempts, then the
       kind: 'slot_stop', reason: 'slot requests exhausted: requirements', refs: [...attempts, ...requests],
     });
     assert.equal(w.record.byCase('c1').at(-1).type, 'evidence.block', 'the block is the last write of the step');
+  });
+});
+
+// The code_work cap (spec 6, 10.3; U8) with an egress change in between (Navigator Q10, re-decided: kind attempt_cap).
+const PROPOSE_ROLE = { kind: 'role', role: 'propose' };
+const seedEvent = (record, caseId, actor, type, payload = {}) => record.append({ caseId, actor, type, payload });
+function seedPlanned(record, caseId) {
+  seedEvent(record, caseId, USER, 'change.created');
+  seedEvent(record, caseId, USER, 'change.accepted');
+  seedEvent(record, caseId, SYSTEM, 'evidence.slot_filled', { slot: 'requirements' });
+  seedEvent(record, caseId, USER, 'change.requirements_approved');
+  seedEvent(record, caseId, SYSTEM, 'evidence.plan', { workItems: [{ id: 'w1', objective: 'first', files: [], dependsOn: [], covers: [] }] });
+  seedEvent(record, caseId, SYSTEM, 'evidence.slot_filled', { slot: 'plan' });
+}
+
+describe('U23 attempt_cap: the code work cap blocks with its own justification, also after an egress change (spec 10.8 bullet 3; Q10)', () => {
+  // resume runs a case again only when it has an egress refusal in its history, so the egress refusal comes first in this order. The
+  // cap-then-egress order of the review is the same code path: the cap return writes its own block whatever block came before it.
+  it('egress refused, then the cap, then egress refused again, then the cap: each return writes its own block, and a repeat cap writes nothing', (t) => {
+    const record = openEventRecord(tmpDir(t));
+    const engine = createEngine({ ...storeEgress(record), record, ports: { code: { run: () => ({ done: false, evidence: [] }) } } });
+    seedPlanned(record, 'c1');
+    seedEvent(record, 'c1', USER, 'change.plan_approved');
+    seedEvent(record, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
+    const setCode = (cloudSetting, codeKind) => {
+      const result = engine.setRepositorySetting({
+        repositoryId: TEST_REPO, profile: 'mixed', setting: cloudSetting, kinds: { ...localEgress.modelKinds, code: codeKind }, actor: USER,
+      });
+      assert.equal(result.ok, true, result.reason);
+    };
+    const deny = () => setCode({ cloud: [] }, 'cloud');
+    const allow = () => setCode(localEgress.setting, 'local');
+
+    // Step 1: code is refused. The egress block is the last event, and the case is blocked.
+    deny();
+    const refused = engine.submit(cmd('task.scope_recorded', 'k1', PROPOSE_ROLE));
+    assert.equal(refused.outcome.status, 'blocked');
+    assert.equal(engine.blockJustification('k1').kind, 'egress_refusal');
+
+    // Step 2: code is allowed. The cap is reached and blocks; its block is the last event.
+    allow();
+    engine.resume('k1');
+    const [exhausted] = eventsOf(record, 'k1', 'evidence.attempts_exhausted');
+    assert.deepEqual(engine.blockJustification('k1'), {
+      kind: 'attempt_cap', caseId: 'k1', reason: 'code work attempts exhausted: Implement', refs: [exhausted.id],
+    });
+
+    // Step 3: code is refused again. The refusal is not written again, but its block is, since the last event is the cap block.
+    deny();
+    engine.resume('k1');
+    assert.equal(engine.blockJustification('k1').kind, 'egress_refusal');
+
+    // Step 4: code is allowed. The cap blocks again, and the cap block is the answer.
+    allow();
+    engine.resume('k1');
+    assert.equal(engine.blockJustification('k1').kind, 'attempt_cap');
+    assert.equal(eventsOf(record, 'k1', 'evidence.attempts_exhausted').length, 1, 'the cap is recorded once');
+
+    // A repeat cap with nothing in between writes no second block.
+    const before = record.byCase('k1').length;
+    engine.resume('k1');
+    assert.equal(record.byCase('k1').length, before, 'a repeat cap run with nothing in between writes nothing');
   });
 });

@@ -6,7 +6,7 @@
 // the only timestamps are the record's own.
 //
 // U23 (spec 10.8 bullet 3): a block is justified from the record. Each covered block site writes one evidence.block {kind, reason, refs}
-// with no requeue. kind is slot_stop, egress_refusal, secret_refusal or tool_block. refs are event ids, never a secret value. The
+// with no requeue. kind is slot_stop, egress_refusal, secret_refusal, tool_block or attempt_cap. refs are event ids, never a secret value. The
 // justification has two shapes, told apart by Array.isArray: the open-child block returns its array of statements (case-state.js), and an
 // evidence-based block returns {kind, caseId, reason, refs} when its evidence.block is the case's own last event, else null. The two shapes
 // are kept on purpose: unifying them changes the pinned open-child array and needs the parent's approval (a U23b limit). Navigator session
@@ -449,14 +449,14 @@ const secretRefusedProblem = (p) => {
   return isSource ? null : 'source must be user_text, an evidence type or a transition type';
 };
 
-// U23 (spec 10.8 bullet 3): the payload of evidence.block is exactly kind, reason and refs. The kind is one of the four block kinds (Navigator
-// Q3); the reason is the reason of the blocked outcome; refs is an array of event ids and may be empty. It never holds a secret value: a
+// U23 (spec 10.8 bullet 3): the payload of evidence.block is exactly kind, reason and refs. The kind is one of the five block kinds (Navigator
+// Q3, and attempt_cap from Q10); the reason is the reason of the blocked outcome; refs is an array of event ids and may be empty. It never holds a secret value: a
 // secret block refers to its evidence.secret_refused event by id only.
-const BLOCK_KINDS = Object.freeze(['slot_stop', 'egress_refusal', 'secret_refusal', 'tool_block']);
+const BLOCK_KINDS = Object.freeze(['slot_stop', 'egress_refusal', 'secret_refusal', 'tool_block', 'attempt_cap']);
 const BLOCK_KEYS = 'kind,reason,refs';
 const blockProblem = (p) => {
   if (Object.keys(p).sort().join(',') !== BLOCK_KEYS) return 'payload is exactly kind, reason and refs';
-  if (!BLOCK_KINDS.includes(p.kind)) return 'kind must be one of slot_stop, egress_refusal, secret_refusal, tool_block';
+  if (!BLOCK_KINDS.includes(p.kind)) return 'kind must be one of slot_stop, egress_refusal, secret_refusal, tool_block, attempt_cap';
   if (!nonEmpty(p.reason)) return 'reason must be a non-empty string';
   return Array.isArray(p.refs) && p.refs.every(nonEmpty) ? null : 'refs must be an array of event id strings';
 };
@@ -1262,9 +1262,10 @@ export function createEngine({
     return { ok: true };
   }
 
+  // Returns the stored event, so a caller can refer to it by id (U23: the attempt cap block refers to its attempts_exhausted record).
   function appendEvidence(run, caseId, type, payload) {
     assertEvidence(type, payload);
-    appendEvent(run, caseId, SYSTEM, type, payload);
+    return appendEvent(run, caseId, SYSTEM, type, payload);
   }
 
   // A slot attempt (U8) is written without a requeue, as a model call is: no rule reads it as a fact, so the case
@@ -1983,9 +1984,13 @@ export function createEngine({
     const since = view.evidence.filter(({ index }) => index > view.entryIndex).map(({ event }) => event);
     const attempts = since.filter((e) => e.type === 'evidence.attempt' && e.payload.state === state).length;
     if (attempts >= cap) {
-      const recorded = since.some((e) => e.type === 'evidence.attempts_exhausted' && e.payload.state === state);
-      if (!recorded) appendEvidence(run, caseId, 'evidence.attempts_exhausted', { state });
-      return blocked(caseId, state === 'Integrate' ? 'integrate attempts exhausted' : `code work attempts exhausted: ${state}`);
+      // U23 (Navigator Q10, re-decided: kind attempt_cap): the cap return writes its block, which refers to the attempts_exhausted record for
+      // this state, the one just written or the earlier one. A repeat with nothing in between writes no second block (recordBlock).
+      const exhausted = since.find((e) => e.type === 'evidence.attempts_exhausted' && e.payload.state === state) ??
+        appendEvidence(run, caseId, 'evidence.attempts_exhausted', { state });
+      const reason = state === 'Integrate' ? 'integrate attempts exhausted' : `code work attempts exhausted: ${state}`;
+      recordBlock(run, caseId, 'attempt_cap', reason, [exhausted.id]);
+      return blocked(caseId, reason);
     }
     appendEvidence(run, caseId, 'evidence.attempt', { step: step.target ?? 'work', state });
     // The per-call path runs only in Implement, where the scope applies (U16, Navigator Q7). Other states keep the single run() call.
