@@ -6,7 +6,8 @@
 // (2) The fanIn limit 40 comes from the spec 8.4 example, not from spec 8.2; the number is in the EquivalentClasses axiom of this ontology version.
 // (3) The consistency scope is supplied by the caller (slice.scope). No U13 source defines InScopeFile or ForbiddenFile membership (spec 8.2 row 5 has no source). With no forbidden list, check returns null, a vacuous pass.
 // (4) overlay, evidence and caseState are validated and not read by any axiom in U13.
-// (5) The ontology version is returned in the justification text; no event records it (spec 10.6 bullet 2 is NOT MET in U13).
+// (5) The ontology version is returned in the justification text. U22 records ONTOLOGY_VERSION on each opening event (src/engine.js,
+//     appendEvent); the per-inference record is a later unit (spec 10.6 bullet 2 is met for the opening event only).
 // (6) Axiom DifferentIndividuals declares WriteRollback and ScopePolicy (U14, spec 8.4). The policy rules are in src/policy-rules.js.
 // (7) candidates() returns HighImpactFile members only; target is validated and not used (no TargetPackage facts).
 

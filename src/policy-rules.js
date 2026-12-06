@@ -17,8 +17,9 @@
 // (5) There is no limit rule: HighImpactFile is the OWL axiom in src/ontology.js only (decision b).
 // (6) The priority order (decision c) is the Navigator's choice. The spec names no order between policy results. The engine calls
 //     orderPolicyResults later; U14 provides the function.
-// (7) No port calls evaluatePolicyRules yet, so no case records the policy version. The evidence.rules_versions event is a vocabulary
-//     entry in src/engine.js; its write waits for the ontology port (spec 10.6 bullet 2 is NOT MET until then).
+// (7) No port calls evaluatePolicyRules yet. U22 records POLICY_VERSION on each opening event (src/engine.js, appendEvent). The
+//     evidence.rules_versions event is a vocabulary entry in src/engine.js; its per-inference write is a later unit (spec 10.6 bullet 2
+//     is met for the opening event only).
 // (8) A body class that no fact or list supplies (for example InScopeFile or HighImpactFile) reads isA facts and matches nothing. The
 //     shipped rules use only the classes that have a source.
 import { ONTOLOGY, validateOntology } from './ontology.js';
