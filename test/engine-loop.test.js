@@ -747,8 +747,9 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
     // U8: each examined answer is recorded as evidence.slot_attempt. Nothing else is written: no plan, no slot_filled.
     assert.deepEqual(typesOf(result.events), [
       'change.requirements_approved', 'evidence.model_call', 'evidence.slot_attempt', 'evidence.model_call', 'evidence.slot_attempt',
+      'evidence.block',
     ]);
-    assert.equal(record.all().length, before + 5);
+    assert.equal(record.all().length, before + 6);
   });
 
   it('plan coach: with a missing file (priority 1) and a cycle (priority 3) at once, the file is coached first, then the cycle once the file is fixed (spec 10.3 bullet 3)', (t) => {
