@@ -8,7 +8,7 @@ The design is in [spec.md](spec.md).
 
 ## What this repository contains
 
-This repository contains a library. It has no command-line program and no server.
+This repository contains a library and a loopback-only HTTP server over it (see Server).
 
 The library is in `src/`. The entry point is `src/index.js`. It exports the engine and its helpers. Your code imports them as ES modules.
 
