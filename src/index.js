@@ -13,5 +13,5 @@ export { WORK_AREA, checkToolCall, normalizePath, scopeFiles, workAreaProblem } 
 export { MODEL_ROLES, CONTENT_CLASSES, GUARDED_ARTEFACTS, checkEgress, stripReasoning, toPlainData, checkNoSecrets, canChange } from './data-control.js';
 export { PRESETS, PROFILE_NAMES, KINDS, checkNames, isSettingsCaseId, kindsOf, kindsShapeProblem, profileProblem, repositoryIdProblem, settingProblem, settingsCaseId, validateSetting } from './profiles.js';
 export { SETTINGS_EVENT, createEgressStore, settingsEventProblem } from './egress-store.js';
-export { SESSION_ATTACHED, SESSION_DETACHED, SESSION_EVENT_TYPES, SESSION_PREFIX, bindingOf, changesSince, detachBoundary, isSessionCaseId, sessionCaseId, sessionEventProblem, sessionIdProblem, summaryOf } from './sessions.js';
+export { SESSION_ATTACHED, SESSION_DETACHED, SESSION_EVENT_TYPES, SESSION_PREFIX, bindingOf, changesSince, changesWithChildren, detachBoundary, isSessionCaseId, sessionCaseId, sessionEventProblem, sessionIdProblem, summaryOf } from './sessions.js';
 export { renderText, viewerModel } from './viewer.js';

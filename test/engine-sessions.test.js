@@ -258,6 +258,93 @@ describe('U20 changes since the last session (spec 7.6; parent condition 1)', ()
   });
 });
 
+// A block as U23 writes it: the payload is exactly kind, reason and refs, and the kind is one of the closed set.
+const BLOCK = { kind: 'slot_stop', reason: 'the slot stopped with no progress', refs: [] };
+
+describe('U24 changes with child task cases (spec 7.6; parent conditions 1 to 3; the U23 block event)', () => {
+  it('the cursor is the change case\'s: a child event before its last detach is not listed, and one after it is', (t) => {
+    const { record, engine } = world(tmpDir(t));
+    seedBlocked(record, 'c1', 'child-1');
+    seed(record, 'child-1', SYSTEM, 'evidence.block', BLOCK);
+    engine.attachSession(attachCmd('s1', 'c1'));
+    engine.detachSession(attachCmd('s1', 'c1'));
+    const detachIndex = record.all().findIndex((e) => e.type === 'session.detached');
+    seed(record, 'child-1', SYSTEM, 'evidence.block', { ...BLOCK, reason: 'blocked again after the detach' });
+    const afterIndex = record.all().length - 1;
+    const result = engine.attachSession(attachCmd('s2', 'c1'));
+    assert.equal(result.changes.bounded, true);
+    assert.equal(result.changes.since, detachIndex);
+    const childEvents = result.changes.events.filter((e) => e.caseId === 'child-1');
+    assert.deepEqual(childEvents.map((e) => [e.recordIndex, e.type]), [[afterIndex, 'evidence.block']]);
+  });
+
+  it('a child block is listed under the child\'s caseId, with the same record index that the record holds', (t) => {
+    const { record, engine } = world(tmpDir(t));
+    seedBlocked(record, 'c1', 'child-1');
+    seed(record, 'child-1', SYSTEM, 'evidence.block', BLOCK);
+    const blockIndex = record.all().findIndex((e) => e.type === 'evidence.block');
+    const result = engine.attachSession(attachCmd('s1', 'c1'));
+    const entry = result.changes.events.find((e) => e.type === 'evidence.block');
+    assert.deepEqual(entry, {
+      caseId: 'child-1',
+      recordIndex: blockIndex,
+      seq: record.all()[blockIndex].seq,
+      type: 'evidence.block',
+      actor: { kind: 'system' },
+    });
+    assert.equal(engine.blockJustification('child-1').kind, BLOCK.kind);
+  });
+
+  it('two child task cases interleave by record index, each entry with its caseId, in exact record order', (t) => {
+    const { record, engine } = world(tmpDir(t));
+    seedPlanned(record, 'c1');
+    seed(record, 'c1', USER, 'change.plan_approved');
+    seed(record, 'child-a', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
+    seed(record, 'child-b', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w2' });
+    seed(record, 'child-b', SYSTEM, 'evidence.block', BLOCK);
+    seed(record, 'child-a', SYSTEM, 'evidence.block', BLOCK);
+    const result = engine.attachSession(attachCmd('s1', 'c1'));
+    const inRecordOrder = record.all()
+      .map((event, index) => ({ event, index }))
+      .filter(({ event }) => ['c1', 'child-a', 'child-b'].includes(event.caseId))
+      .map(({ event, index }) => [index, event.caseId, event.type]);
+    assert.deepEqual(
+      result.changes.events.map((e) => [e.recordIndex, e.caseId, e.type]),
+      inRecordOrder,
+    );
+    const children = result.changes.events.filter((e) => e.caseId !== 'c1').map((e) => `${e.caseId}:${e.type}`);
+    assert.deepEqual(children, [
+      'child-a:task.created',
+      'child-b:task.created',
+      'child-b:evidence.block',
+      'child-a:evidence.block',
+    ]);
+  });
+
+  it('a session stream and a settings stream never enter the list, and no child is taken from either', (t) => {
+    const { record, engine } = world(tmpDir(t));
+    seedBlocked(record, 'c1', 'child-1');
+    engine.attachSession(attachCmd('s1', 'c1'));
+    engine.attachSession(attachCmd('s2', 'c1'));
+    const result = engine.attachSession(attachCmd('s3', 'c1'));
+    assert.ok(record.byCase('session:s1').length > 0);
+    assert.ok(record.all().some((e) => e.caseId.startsWith('settings:')));
+    assert.equal(result.changes.events.some((e) => /^(session|settings):/.test(e.caseId)), false);
+    assert.deepEqual(result.summary.children.map((c) => c.caseId), ['child-1']);
+    assert.ok(result.changes.events.some((e) => e.caseId === 'child-1'));
+  });
+
+  it('an unrelated change case and its child never appear in the list of this case', (t) => {
+    const { record, engine } = world(tmpDir(t));
+    seedBlocked(record, 'c1', 'child-1');
+    seedBlocked(record, 'c2', 'child-2');
+    seed(record, 'child-2', SYSTEM, 'evidence.block', BLOCK);
+    const result = engine.attachSession(attachCmd('s1', 'c1'));
+    assert.ok(result.changes.events.some((e) => e.caseId === 'child-1'));
+    assert.equal(result.changes.events.some((e) => e.caseId === 'c2' || e.caseId === 'child-2'), false);
+  });
+});
+
 describe('U20 block justification (spec 3 and 10.8 bullet 3; the blocked outcome keeps its shape)', () => {
   it('a case blocked by an open child: its justification names the child, through the query and the attach summary', (t) => {
     const { record, engine } = world(tmpDir(t));
