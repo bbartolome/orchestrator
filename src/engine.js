@@ -12,6 +12,10 @@
 // are kept on purpose: unifying them changes the pinned open-child array and needs the parent's approval (a U23b limit). Navigator session
 // b53b216745b143169bcf4246b826d918 decided Q1 to Q3 and the shape.
 //
+// VOCABULARY (U25 Part B, parent ruling): evidence.inference, written once per plan attempt by the engine, not requeued, when
+// ports.ontology.inferFor is supplied. No src module supplies ports.ontology yet, so this path is tested only.
+// Its payload is exactly { facts, versions } (inferenceProblem). The write is at the plan ontology check, before the check.
+//
 // LIMITS (each is owned by a later unit; neither is changed here):
 // (a) RESOLVED in U18 (spec 10.2 bullet 12). Propose and code port calls are recorded as evidence.model_call with role propose or code.
 //     The gauge is the triage role (spec 9.1). A propose record names the configured propose model (a reply has no model id, limit (e)).
@@ -421,6 +425,28 @@ const rulesVersionsProblem = (p) => (Object.keys(p).sort().join(',') === RULES_V
   ? null
   : 'payload is exactly ontology and policy, each a non-empty string');
 
+// U25 Part B (spec 10.6 bullets 4 to 8, 13 and 14): the payload of evidence.inference is exactly facts and versions. Each fact is a plain
+// object with non-empty string s, p and o, trust 'evidence' and a non-empty justification. versions is checked by rulesVersionsProblem.
+const INFERENCE_KEYS = 'facts,versions';
+function inferenceFactProblem(fact) {
+  if (!isPlainObject(fact)) return 'each fact is a plain object';
+  if (!nonEmpty(fact.s) || !nonEmpty(fact.p) || !nonEmpty(fact.o)) return 'each fact has non-empty string s, p and o';
+  if (fact.trust !== 'evidence') return "each fact has trust 'evidence'";
+  if (!nonEmpty(fact.justification)) return 'each fact has a non-empty justification';
+  return null;
+}
+function inferenceProblem(p) {
+  if (!isPlainObject(p)) return 'payload must be a plain object';
+  if (Object.keys(p).sort().join(',') !== INFERENCE_KEYS) return 'payload is exactly facts and versions';
+  if (!Array.isArray(p.facts)) return 'facts must be an array';
+  for (const fact of p.facts) {
+    const why = inferenceFactProblem(fact);
+    if (why !== null) return why;
+  }
+  if (!isPlainObject(p.versions)) return 'versions must be a plain object';
+  return rulesVersionsProblem(p.versions) === null ? null : 'versions is exactly ontology and policy, each a non-empty string';
+}
+
 // U17 (spec 10.7 bullet 5): the payload of evidence.egress_refused is exactly role, reason and classes. The role is a model role, the
 // reason is one the gate gives, and classes lists content classes (it may be empty).
 const EGRESS_REFUSED_KEYS = 'classes,reason,role';
@@ -493,8 +519,11 @@ const EVIDENCE_RULES = {
   'evidence.blocker': idField('findingId'),
   'evidence.blocker_cleared': idField('findingId'),
   'evidence.model_call': (p) => (nonEmpty(p.role) && nonEmpty(p.model) ? null : 'role and model must be non-empty strings'),
-  // U14 (spec 10.6 bullet 2): the rule versions one inference used. The system actor writes it, once per inference use.
+  // U14 (spec 10.6 bullet 2): the rule versions one inference used. The engine no longer writes it per inference: since U25 Part B the
+  // versions are inside evidence.inference. The entry and its tests are unchanged.
   'evidence.rules_versions': rulesVersionsProblem,
+  // U25 Part B (spec 10.6 bullets 4 to 8, 13 and 14): one inference use. The payload is exactly { facts, versions }. Each fact is a plain object with string s, p and o, trust === 'evidence', and a non-empty string justification. versions is checked by rulesVersionsProblem.
+  'evidence.inference': inferenceProblem,
   // U17 (spec 10.7 bullet 5): a model-role call the egress gate refused. The payload is exactly role, reason and classes.
   'evidence.egress_refused': egressRefusedProblem,
   // U17 (spec 10.7 bullet 6): a write that the secret check refused. The engine writes it with the raw append, never through the check.
@@ -1638,7 +1667,7 @@ export function createEngine({
 
   // One code criterion on the answer body. Returns null when it passes, { values } when it fails, or { blocked }
   // when its input is not available. A criterion whose port is absent is never a pass. An unknown check throws.
-  function codeVerdict(caseId, check, body) {
+  function codeVerdict(run, caseId, check, body) {
     switch (check) {
       case 'plan_files_in_graph':
         if (typeof ports?.graph?.hasFile !== 'function') {
@@ -1661,6 +1690,17 @@ export function createEngine({
       case 'plan_ontology_consistent': {
         if (typeof ports?.ontology?.check !== 'function') {
           return { blocked: 'plan_ontology_consistent needs the ontology (U13)' };
+        }
+        // U25 Part B (spec 10.6 bullet 8): one inference use per plan check, written before the check, with no requeue. The inference comes only
+        // from the port's inferFor; the engine does not infer itself. A port without inferFor writes nothing.
+        if (typeof ports?.ontology?.inferFor === 'function') {
+          const inference = ports.ontology.inferFor(caseId);
+          if (!isPlainObject(inference) || !Array.isArray(inference.facts) || !isPlainObject(inference.versions)) {
+            throw new TypeError('ontology port inferFor must return { facts: an array, versions: a plain object }');
+          }
+          const payload = { facts: inference.facts, versions: inference.versions };
+          assertEvidence('evidence.inference', payload);
+          appendEvent(run, caseId, SYSTEM, 'evidence.inference', payload, false);
         }
         const why = ports.ontology.check(body, caseId);
         if (why === null) return null;
@@ -1944,7 +1984,7 @@ export function createEngine({
       if (envelope.kind !== 'answer') return { status: 'waiting', caseId, step, envelope };
       const verdicts = codeCriteria.map((criterion) => ({
         criterion,
-        verdict: codeVerdict(caseId, criterion.check, envelope.body),
+        verdict: codeVerdict(run, caseId, criterion.check, envelope.body),
       }));
       const stuck = verdicts.find(({ verdict }) => verdict?.blocked !== undefined);
       if (stuck !== undefined) {
