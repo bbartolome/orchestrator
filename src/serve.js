@@ -164,6 +164,8 @@ function readBody(req) {
     });
     req.on('end', () => settle({ raw: Buffer.concat(chunks).toString('utf8') }));
     req.on('error', () => settle({ aborted: true }));
+    // A client that leaves before the end ends with 'close' and no 'end': settle, so the handler never waits forever.
+    req.on('close', () => settle({ aborted: true }));
   });
 }
 
@@ -256,7 +258,7 @@ function run(argv) {
     return 1;
   }
   const server = createHttpServer(createRouter(engine));
-  server.once('error', (err) => {
+  server.on('error', (err) => {
     process.stderr.write(`serve: cannot listen on ${HOST}:${options.port}: ${err.message}\n`);
     process.exitCode = 1;
   });

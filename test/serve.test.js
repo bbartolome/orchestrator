@@ -249,12 +249,16 @@ describe('U27 routes (spec section 3)', () => {
   });
 
   it('POST /cases/block-justification answers {ok:true, justification} from engine.blockJustification(body.caseId)', async () => {
-    const engine = fakeEngine({ blockJustification: () => ['open child case: c2', 'last statement'] });
+    const engine = fakeEngine({ blockJustification: (...args) => {
+      engine.calls.push({ name: 'blockJustification', args });
+      return ['open child case: c2', 'last statement'];
+    } });
     await withServer(engine, async (port) => {
       const res = await call(port, 'POST', '/cases/block-justification', { body: { caseId: 'c1' } });
       assert.equal(res.status, 200);
       assert.deepEqual(parsed(res), { ok: true, justification: ['open child case: c2', 'last statement'] });
     });
+    assert.deepEqual(engine.calls, [{ name: 'blockJustification', args: ['c1'] }]);
   });
 
   it('a wrong method on a known path answers 405 with an allow header', async () => {
@@ -272,6 +276,7 @@ describe('U27 routes (spec section 3)', () => {
       const postText = await call(port, 'POST', '/cases.txt', { body: {} });
       assert.equal(postText.status, 405);
       assert.equal(postText.headers.allow, 'GET');
+      assert.deepEqual(parsed(postText), { ok: false, error: 'MethodNotAllowed', message: 'this path takes GET' });
     });
   });
 
