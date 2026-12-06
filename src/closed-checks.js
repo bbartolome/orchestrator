@@ -1,26 +1,38 @@
-// Closed checks (U15). Implements spec.md 8.5 (one pure check for each of the six minimum closed checks) and 10.6 bullet 9 (each guard
-// and each closure condition that reads an absence is a closed check). A closed check reads its inputs as complete. It returns
+// Closed checks (U15). Implements spec.md 8.5 (one pure check for each of the six minimum closed checks) and 10.6 bullet 10 (spec.md
+// line 891: each guard and each closure condition that reads an absence is a closed check). A closed check reads its inputs as complete. It returns
 // { ok: true }, or { ok: false, justification } where the justification names the absent or open items (spec 8.5 and the glossary).
 // Pure: no I/O, no clock, no model call, no randomness. It never changes a case, and it imports nothing from engine.js.
-// Decisions: Navigator session 11aa927dc2b94f25aae9bbb14437a93a, Q1 option A (pure checks only, no engine wiring), Q2 to Q6 option A
+// Decisions: Navigator session 11aa927dc2b94f25aae9bbb14437a93a, Q1 option A (pure checks only, no engine wiring at U15), Q2 to Q6 option A
 // (one input source for each row, with the empty-input rule of each row), and the blocker fixtures of the challenge (option B).
+// U25 Part A wires row 3 only (Navigator session 8e8b4fb6be3845d391ab11a081512b36, set_plan steps A1 to A3).
 //
 // LIMITS:
-// (1) No engine guard or fact producer calls these checks. src/engine.js factsOf (openChildren, blockerOpen, acceptanceEvidence) and the
-//     guards of src/case-state.js are unchanged. Spec 10.6 bullet 9 is not fully met until a wiring unit lands.
+// (1) Only row 3 is wired. src/engine.js factsOf sets blockerOpen through the engine's blockerOpen (src/engine.js:1110), which calls
+//     noBlockerOpen (limit 4). openChildren stays a count, so row 5 (noChildOpen, limit 6) is not wired. Rows 1, 2, 4 and 6 are not
+//     wired either (limits 2, 3, 5 and 7). The guards of src/case-state.js are unchanged. Spec 10.6 bullet 10 (spec.md line 891) is
+//     therefore not fully met. The fact is produced only for change cases (src/engine.js factsOf, state.kind 'change'), so row 3 is not
+//     applied to the closure of a task case.
 // (2) Row 1, workItemReady. No indexer fact emits dependsOn or OpenWorkItem (src/policy-rules.js:12), so policy.block-open-dependency
 //     does not fire in production. In production row 1 passes vacuously until a unit writes those facts. BlockedWorkItem, MigrationFile,
-//     TaskCase and OpenWorkItem are policy classes (src/policy-rules.js:34), not ontology classes (src/policy-rules.js:14).
-// (3) Row 2, criteriaHaveEvidence. The criteria are the requirement ids in evidence.slot_filled.requirementIds (src/engine.js:656). That
+//     TaskCase and OpenWorkItem are policy classes (src/policy-rules.js:34), not ontology classes (src/policy-rules.js:14). Row 1 is not
+//     wired: the engine supplies no policy results (no evaluatePolicyRules call in src/engine.js), so wiring would pass vacuously.
+// (3) Row 2, criteriaHaveEvidence. The criteria are the requirement ids in evidence.slot_filled.requirementIds (src/engine.js:937). That
 //     mapping is an assumption: spec.md does not define an acceptance criterion (spec.md:54 defines a slot criterion and says it is not
-//     one). No event writes evidence per criterion; evidence.acceptance carries one boolean (src/engine.js:358).
-// (4) Row 3, noBlockerOpen. The set fold is copied from blockerOpen (src/engine.js:750-757). That function is nested in createEngine and
-//     cannot be imported. The copy pins the intended semantics. It does not guard against drift. The wiring unit replaces the copy.
-// (5) Row 4, objectivesHaveTests. The objective is the plan work item id (src/engine.js:175). That mapping is an assumption, since spec.md
-//     does not define one. No event links a test or a check to one objective, so the caller supplies testedIds.
-// (6) Row 5, noChildOpen. The test 'Closed' is copied from src/engine.js:769 and is not imported.
+//     one). No event records per-criterion results: evidence.acceptance carries one boolean (src/engine.js:482). Row 2 is not wired,
+//     because wiring would fail closed on the Verify flows.
+// (4) Row 3, noBlockerOpen. The fold was copied from the engine's blockerOpen. The copy is removed from the engine, so there is one copy:
+//     blockerOpen (src/engine.js:1110) returns !noBlockerOpen({ evidence }).ok. The fold reads evidence.blocker and evidence.blocker_cleared
+//     in order, by findingId. A malformed blocker event (no non-empty findingId) makes noBlockerOpen fail closed, so blockerOpen is true.
+//     The engine's validator refuses such events (src/engine.js idField), so only a write made around the engine can reach this.
+// (5) Row 4, objectivesHaveTests. The objective is the plan work item id (planProblem, src/engine.js:225). That mapping is an assumption,
+//     since spec.md does not define one. No event links a test or a check to one objective, so the caller supplies testedIds. Row 4 is not
+//     wired: no event records per-objective results (evidence.acceptance is one boolean, src/engine.js:482), so wiring would fail closed on
+//     the Verify flows.
+// (6) Row 5, noChildOpen. The test 'Closed' is copied from src/engine.js:1124 (openChildren) and is not imported. Row 5 is not wired:
+//     openChildren stays a count, so the engine has no child list to pass to noChildOpen.
 // (7) Row 6, mandatoryTasksDone. No event records that a mandatory task is done, so the caller supplies donePairs. policyTasksDone
-//     (src/legal-steps.js:74) is unchanged. A result is matched on its s and o fields, as evaluatePolicyRules returns them.
+//     (src/legal-steps.js:74) is unchanged. A result is matched on its s and o fields, as evaluatePolicyRules returns them. Row 6 is not
+//     wired: the engine supplies no policy results (no evaluatePolicyRules call in src/engine.js), so wiring would pass vacuously.
 // (8) Spec 10.6 bullet 2 (a case records the versions it used) is not in U15.
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -58,7 +70,8 @@ export function criteriaHaveEvidence({ criteriaIds, evidencedIds } = {}) {
 }
 
 // Row 3 (spec 8.5): no blocker finding is open. Used by closure of a case. It folds evidence.blocker and evidence.blocker_cleared in
-// order, one set of findingIds (the rule of src/engine.js:750-757, copied). The evidence entries have the shape of the engine record: { event }.
+// order, one set of findingIds. The engine's blockerOpen (src/engine.js:1110) calls this function; it is the only copy of the fold. The evidence
+// entries have the shape of the engine record: { event }.
 export function noBlockerOpen({ evidence } = {}) {
   if (!Array.isArray(evidence)) return fail('evidence not supplied');
   const open = new Set();
