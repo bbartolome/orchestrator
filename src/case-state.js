@@ -326,3 +326,13 @@ export function blockJustification(state, facts = {}, openChildIds = []) {
   }
   return [...openChildIds].sort().map((id) => `open child case: ${id}`).concat(CHILD_CLOSING_STATEMENT);
 }
+
+// The justification of an evidence-based block (U23; spec 10.8 bullet 3; Navigator Q1 option A and the shape decision). It is the object
+// {kind, caseId, reason, refs} of the case's evidence.block, and only when that event is the case's own last event: any later event means
+// the block is no longer the answer, so the result is null. lastEvent is the case's last event in the record, or undefined. Pure: no I/O.
+// The open-child statements are a different shape (an array), so a caller tells the two apart with Array.isArray.
+export function evidenceBlockJustification(caseId, lastEvent) {
+  if (lastEvent === undefined || lastEvent.type !== 'evidence.block') return null;
+  const { kind, reason, refs } = lastEvent.payload;
+  return { kind, caseId, reason, refs: [...refs] };
+}

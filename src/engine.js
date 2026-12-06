@@ -5,6 +5,13 @@
 // record is the only write path). The engine makes no model, network or clock call of its own;
 // the only timestamps are the record's own.
 //
+// U23 (spec 10.8 bullet 3): a block is justified from the record. Each covered block site writes one evidence.block {kind, reason, refs}
+// with no requeue. kind is one of BLOCK_KINDS (the 13 kinds of the closed set, each decided per block return). refs are event ids, never a secret value. The
+// justification has two shapes, told apart by Array.isArray: the open-child block returns its array of statements (case-state.js), and an
+// evidence-based block returns {kind, caseId, reason, refs} when its evidence.block is the case's own last event, else null. The two shapes
+// are kept on purpose: unifying them changes the pinned open-child array and needs the parent's approval (a U23b limit). Navigator session
+// b53b216745b143169bcf4246b826d918 decided Q1 to Q3 and the shape.
+//
 // LIMITS (each is owned by a later unit; neither is changed here):
 // (a) RESOLVED in U18 (spec 10.2 bullet 12). Propose and code port calls are recorded as evidence.model_call with role propose or code.
 //     The gauge is the triage role (spec 9.1). A propose record names the configured propose model (a reply has no model id, limit (e)).
@@ -126,7 +133,9 @@
 //          with no call is refused with TypeError.
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { CLOSURE_REASON, applyEvent, blockJustification as blockJustificationOf, blockReason, checkEvent, foldCase } from './case-state.js';
+import {
+  CLOSURE_REASON, applyEvent, blockJustification as blockJustificationOf, blockReason, checkEvent, evidenceBlockJustification, foldCase,
+} from './case-state.js';
 import { legalSteps, selectStep } from './legal-steps.js';
 import { NECESSITY_CRITERION, NOT_SURE_COACH, REQUEST_REFUSED_COACH, getSlotDefinitions, readEnvelope } from './slot-contracts.js';
 import { GRAPH_TOOLS, READ_ONLY_TOOLS, requestKey, runGates } from './request-gates.js';
@@ -440,6 +449,22 @@ const secretRefusedProblem = (p) => {
   return isSource ? null : 'source must be user_text, an evidence type or a transition type';
 };
 
+// U23 (spec 10.8 bullet 3): the payload of evidence.block is exactly kind, reason and refs. The kind is one of the five block kinds (Navigator
+// Q3, and attempt_cap from Q10); the reason is the reason of the blocked outcome; refs is an array of event ids and may be empty. It never holds a secret value: a
+// secret block refers to its evidence.secret_refused event by id only.
+const BLOCK_KINDS = Object.freeze([
+  'slot_stop', 'egress_refusal', 'secret_refusal', 'tool_block', 'attempt_cap',
+  'no_work_item', 'transition_refused', 'criterion_unavailable', 'gauge_unconfigured', 'work_area_refused', 'call_turns_exhausted',
+  'no_legal_step', 'triage_unresolved',
+]);
+const BLOCK_KEYS = 'kind,reason,refs';
+const blockProblem = (p) => {
+  if (Object.keys(p).sort().join(',') !== BLOCK_KEYS) return 'payload is exactly kind, reason and refs';
+  if (!BLOCK_KINDS.includes(p.kind)) return `kind must be one of ${BLOCK_KINDS.join(', ')}`;
+  if (!nonEmpty(p.reason)) return 'reason must be a non-empty string';
+  return Array.isArray(p.refs) && p.refs.every(nonEmpty) ? null : 'refs must be an array of event id strings';
+};
+
 // The evidence vocabulary (validated on write). The engine writes these. Most carry the system actor. An answer, an amendment and a
 // rejection carry the user's actor, because the user made them.
 const EVIDENCE_RULES = {
@@ -473,6 +498,8 @@ const EVIDENCE_RULES = {
   'evidence.egress_refused': egressRefusedProblem,
   // U17 (spec 10.7 bullet 6): a write that the secret check refused. The engine writes it with the raw append, never through the check.
   'evidence.secret_refused': secretRefusedProblem,
+  // U23 (spec 10.8 bullet 3): the block justification of a blocked case. The payload is exactly kind, reason and refs (see blockProblem).
+  'evidence.block': blockProblem,
 };
 // The evidence the code port may write, per state. Any other type, in any state, is refused.
 const CODE_EVIDENCE = {
@@ -634,6 +661,14 @@ function slotAttemptsOf(view, slot) {
   return view.evidence
     .filter(({ event, index }) => event.type === 'evidence.slot_attempt' && event.payload.slot === slot && index > view.entryIndex)
     .map(({ event }) => event.payload);
+}
+
+// U23 (spec 10.8 bullet 3; Navigator Q6 and Q7): the ids of the events of one slot since the state entry, in record order. The type is the
+// event type, and only, when given, keeps the events whose payload passes it. A slot stop refers to the events it reads, by cause.
+function slotEventIdsOf(view, slot, type, only = () => true) {
+  return view.evidence
+    .filter(({ event, index }) => event.type === type && event.payload.slot === slot && index > view.entryIndex && only(event.payload))
+    .map(({ event }) => event.id);
 }
 
 // The read model of one case (U21). Each gauge call is a triage model_call whose input has a criterionId (spec 10.3). The output of a refused
@@ -857,6 +892,10 @@ function slotStopOf(attempts, budgetAttempts) {
   return null;
 }
 
+// The reason of a slot stop (U23 reuses it for the slot_stop block, so the outcome and the block always agree).
+const slotStopReasonOf = (slot, why) => (why === 'no progress' ? `slot no progress: ${slot}`
+  : why === 'requests' ? `slot requests exhausted: ${slot}` : `slot attempts exhausted: ${slot}`);
+
 // The blocked outcome of a slot stop, with the best attempt and the criteria that failed on it (spec 10.3 bullet 13). The best
 // attempt fails the fewest criteria, and ties go to the later attempt. It is recomputed from the attempts each time.
 // criteriaThatFailed is labelled as such, and is partial by design: every failed code criterion, and at most one gauge
@@ -867,12 +906,10 @@ function slotStopOutcome(caseId, slot, attempts, why) {
     if (a.outcome !== 'failed') continue;
     if (best === null || a.failed.length <= best.failed.length) best = a;
   }
-  const reason = why === 'no progress' ? `slot no progress: ${slot}`
-    : why === 'requests' ? `slot requests exhausted: ${slot}` : `slot attempts exhausted: ${slot}`;
   return {
     status: 'blocked',
     caseId,
-    reason,
+    reason: slotStopReasonOf(slot, why),
     slot,
     bestAttempt: best === null ? null : { answer: best.answer, failed: best.failed },
     criteriaThatFailed: best === null ? [] : best.failed,
@@ -1009,11 +1046,14 @@ export function createEngine({
   }
 
   // The approved plan of a case: the latest evidence.plan written before its current Execute entry.
+  // The approved plan of a case in this entry: its last evidence.plan before the entry, or undefined (U23: the no-work-item block refers to it).
+  function approvedPlanOf(snap, caseId, entryIndex) {
+    return (snap.byCase.get(caseId) ?? []).filter(({ event, index }) => event.type === 'evidence.plan' && index < entryIndex).at(-1)?.event;
+  }
+
   function approvedItems(snap, caseId, entryIndex) {
-    const plans = (snap.byCase.get(caseId) ?? []).filter(
-      ({ event, index }) => event.type === 'evidence.plan' && index < entryIndex,
-    );
-    return plans.length > 0 ? plans.at(-1).event.payload.workItems : [];
+    const plan = approvedPlanOf(snap, caseId, entryIndex);
+    return plan !== undefined ? plan.payload.workItems : [];
   }
 
   // A work item is released in this Execute entry only by a task.created that names this parent and
@@ -1229,9 +1269,10 @@ export function createEngine({
     return { ok: true };
   }
 
+  // Returns the stored event, so a caller can refer to it by id (U23: the attempt cap block refers to its attempts_exhausted record).
   function appendEvidence(run, caseId, type, payload) {
     assertEvidence(type, payload);
-    appendEvent(run, caseId, SYSTEM, type, payload);
+    return appendEvent(run, caseId, SYSTEM, type, payload);
   }
 
   // A slot attempt (U8) is written without a requeue, as a model call is: no rule reads it as a fact, so the case
@@ -1251,18 +1292,31 @@ export function createEngine({
   // this run, and the refusal would repeat until the step budget stops the run.
   function appendEgressRefused(run, caseId, payload) {
     assertEvidence('evidence.egress_refused', payload);
-    appendEvent(run, caseId, SYSTEM, 'evidence.egress_refused', payload, false);
+    return appendEvent(run, caseId, SYSTEM, 'evidence.egress_refused', payload, false);
+  }
+
+  // The block justification of a blocked case (U23, spec 10.8 bullet 3). It is written with no requeue, as the refusals are: no rule reads it as
+  // a fact. A repeat is skipped only when the case's last event is an evidence.block with the same kind, reason and ordered refs (Navigator Q2,
+  // option A). An earlier equal block does not count, so a block that came after other events is written again. refs are event ids.
+  function recordBlock(run, caseId, kind, reason, refs) {
+    const last = record.byCase(caseId).at(-1);
+    if (last?.type === 'evidence.block' && last.payload.kind === kind && last.payload.reason === reason &&
+      isDeepStrictEqual(last.payload.refs, refs)) return;
+    const payload = { kind, reason, refs: [...refs] };
+    assertEvidence('evidence.block', payload);
+    appendEvent(run, caseId, SYSTEM, 'evidence.block', payload, false);
   }
 
   // A secret refusal (U17, decision B) is written with the raw append: no requeue, and no scan of its own payload. The case keeps one
-  // record for each path, pattern and source, so a repeat of the same refused write adds nothing.
+  // record for each path, pattern and source, so a repeat of the same refused write adds nothing. It returns the event that holds the
+  // refusal, the new one or the earlier one (U23: a block refers to it by id).
   function recordSecretRefusal(run, { caseId, path, pattern, source }) {
-    const seen = record.byCase(caseId).some(({ type, payload }) =>
-      type === 'evidence.secret_refused' && payload.path === path && payload.pattern === pattern && payload.source === source);
-    if (seen) return;
+    const earlier = record.byCase(caseId).filter(({ type, payload }) =>
+      type === 'evidence.secret_refused' && payload.path === path && payload.pattern === pattern && payload.source === source).at(-1);
+    if (earlier !== undefined) return earlier;
     const payload = { path, pattern, source };
     assertEvidence('evidence.secret_refused', payload);
-    storeEvent(run, caseId, SYSTEM, 'evidence.secret_refused', payload, false);
+    return storeEvent(run, caseId, SYSTEM, 'evidence.secret_refused', payload, false);
   }
 
   // A write that holds a secret value blocks the case whose step or submit it was (U17, decision B): that case gets the blocked result with the
@@ -1280,7 +1334,11 @@ export function createEngine({
       run.queue = run.queue.filter((id) => id !== err.caseId);
       run.queued.delete(err.caseId);
     }
-    recordSecretRefusal(run, { caseId: err.caseId, path: err.path, pattern: err.pattern, source: err.source });
+    const refusal = recordSecretRefusal(run, { caseId: err.caseId, path: err.path, pattern: err.pattern, source: err.source });
+    // U23 (Navigator Q5, option A): each blocked case has its own block. The case that holds the refusal refers to it by id. The step's case,
+    // when it is another case, holds no refusal of its own, so its block has no refs and nothing from another stream.
+    if (err.caseId !== caseId) recordBlock(run, caseId, 'secret_refusal', SECRET_REASON, []);
+    recordBlock(run, err.caseId, 'secret_refusal', SECRET_REASON, [refusal.id]);
   }
 
   // Every model call is recorded with its role, model, input, output and result of validation (U18; spec 10.2 bullet 12). The write goes
@@ -1290,7 +1348,7 @@ export function createEngine({
   // the case before the tool runs. A redacted record that the check refuses too (the model name holds the secret) is skipped.
   function recordModelCall(run, caseId, role, fields) {
     try {
-      appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({ role, ...fields }), false);
+      return appendEvent(run, caseId, SYSTEM, 'evidence.model_call', modelCallPayload({ role, ...fields }), false);
     } catch (err) {
       if (!(err instanceof SecretRefusal)) throw err;
       try {
@@ -1332,7 +1390,9 @@ export function createEngine({
   // The egress gate of one model role (U17; spec 10.7 bullet 5). It is shared by gatedCall and by the gauge pre-flight of fillSlot, so the rule
   // is written once. Returns null when the call may go. A refused call writes its evidence.egress_refused into run and returns the blocked
   // result (isGateBlock). Decision B: a refusal that the case already has with the same role and reason is not written again, for every caller.
-  function egressGate(run, caseId, role, classes) {
+  // U23 (Navigator Q8, option B): writesBlock is false only where the caller does not return a blocked outcome (the free-text triage refusal),
+  // so the refusal is recorded and no block is written. Every other caller writes the block.
+  function egressGate(run, caseId, role, classes, writesBlock = true) {
     // The kind comes from the stored kinds of this repository, never from a model name (U19). No entry gives the cloud kind and no setting,
     // so the call is refused as having no egress context.
     const current = egressStore.get(repositoryId);
@@ -1343,9 +1403,12 @@ export function createEngine({
       setting: current?.setting,
     });
     if (verdict.ok) return null;
-    const seen = record.byCase(caseId).some(({ type, payload }) =>
-      type === 'evidence.egress_refused' && payload.role === role && payload.reason === verdict.reason);
-    if (!seen) appendEgressRefused(run, caseId, { role, reason: verdict.reason, classes: [...classes] });
+    // U23 (Navigator Q4): a blocking refusal writes the block, and the block refers to the refusal event by id: the new one, or the earlier one
+    // with the same role and reason that the dedupe above found.
+    const earlier = record.byCase(caseId).filter(({ type, payload }) =>
+      type === 'evidence.egress_refused' && payload.role === role && payload.reason === verdict.reason).at(-1);
+    const refusal = earlier ?? appendEgressRefused(run, caseId, { role, reason: verdict.reason, classes: [...classes] });
+    if (writesBlock) recordBlock(run, caseId, 'egress_refusal', verdict.reason, [refusal.id]);
     return gateBlock(verdict.reason, true);
   }
 
@@ -1353,8 +1416,8 @@ export function createEngine({
   // setting, and checks the content classes the call sends. A refused call is not made: its refusal is written, and a blocked result
   // comes back. An allowed call is made, and its reply is stripped of reasoning keys (U17 decision P1) before anything reads it. A
   // role with no kind is cloud, and with no setting a cloud call is refused as having no egress context.
-  function gatedCall(run, caseId, role, method, arg, classes) {
-    const refusal = egressGate(run, caseId, role, classes);
+  function gatedCall(run, caseId, role, method, arg, classes, writesBlock = true) {
+    const refusal = egressGate(run, caseId, role, classes, writesBlock);
     if (refusal !== null) return refusal;
     const reply = callPort(ports, role, method, arg);
     if (role !== 'code') return strippedReply(reply);
@@ -1461,7 +1524,12 @@ export function createEngine({
     }
   }
 
-  const stopIfRefused = (caseId, result) => (result.ok ? null : blocked(caseId, result.reason));
+  // A refused transition (U23, Navigator decision, kind transition_refused, refs []): the block is written on the caller's case.
+  const stopIfRefused = (run, caseId, result) => {
+    if (result.ok) return null;
+    recordBlock(run, caseId, 'transition_refused', result.reason, []);
+    return blocked(caseId, result.reason);
+  };
 
   // The model check (U11a; spec 10.2 bullet 11). Both model ids must be non-empty and differ. A reply is from the triage model only when
   // it is an object whose model is ports.models.gauge and not ports.models.propose. The interpret path and the tie path both use it.
@@ -1475,31 +1543,38 @@ export function createEngine({
   // Asks the triage role to choose on a tie (spec 6, 10.2 bullets 4, 11 and 12). Returns { step } with the offered step it chose, or
   // { blocked } with the reason the case stops. Nothing throws here (U11a): a reply from another model, or one that is not an object or
   // has no model name, is recorded with ok false and blocks the case. An unconfigured triage port or model makes no call and no record.
+  // U23 (Navigator decision, kind triage_unresolved): a tie the triage role could not settle. The block is written on the caller's case with the
+  // reason of the return; refs are the model_call written just before it, or [] when none was written.
+  function triageUnresolved(run, caseId, reason, refs) {
+    recordBlock(run, caseId, 'triage_unresolved', reason, refs);
+    return { blocked: reason };
+  }
+
   function chooseByTriage(run, caseId, candidates) {
-    if (!tieConfigured()) return { blocked: TRIAGE_NOT_CONFIGURED };
+    if (!tieConfigured()) return triageUnresolved(run, caseId, TRIAGE_NOT_CONFIGURED, []);
     const answer = gatedCall(run, caseId, 'triage', 'choose', { caseId, candidates }, ['case']);
     if (isGateBlock(answer)) return { blocked: answer.blocked };
     const offered = candidates.map(shape);
     if (!fromTriageModel(answer)) {
-      recordModelCall(run, caseId, 'triage', {
+      const call = recordModelCall(run, caseId, 'triage', {
         model: modelNameOf(answer, ports.models.gauge),
         input: offered,
         output: boundedRawOf(answer),
         result: { ok: false, reason: TRIAGE_FOREIGN_REPLY },
       });
-      return { blocked: TRIAGE_FOREIGN_REPLY };
+      return triageUnresolved(run, caseId, TRIAGE_FOREIGN_REPLY, [call.id]);
     }
     const model = modelNameOf(answer, ports.models.gauge);
     const chosen = answer.choice !== null && typeof answer.choice === 'object' ? shape(answer.choice) : null;
     const index = chosen === null ? -1 : candidates.findIndex((s) => isDeepStrictEqual(shape(s), chosen));
     if (index === -1) {
-      recordModelCall(run, caseId, 'triage', {
+      const call = recordModelCall(run, caseId, 'triage', {
         model,
         input: offered,
         output: null,
         result: { ok: false, reason: 'not an offered step' },
       });
-      return { blocked: TRIAGE_NOT_OFFERED };
+      return triageUnresolved(run, caseId, TRIAGE_NOT_OFFERED, [call.id]);
     }
     // The success result has the same fields as the interpret record (U18): ok and reason.
     recordModelCall(run, caseId, 'triage', {
@@ -1513,15 +1588,27 @@ export function createEngine({
 
   function releaseWorkItem(run, caseId) {
     const snap = snapshot();
-    const [item] = pendingItems(snap, caseId, viewOf(snap, caseId).entryIndex);
-    if (item === undefined) return blocked(caseId, 'no unreleased work item');
+    const entryIndex = viewOf(snap, caseId).entryIndex;
+    const [item] = pendingItems(snap, caseId, entryIndex);
+    if (item === undefined) {
+      // U23 (Navigator decision, kind no_work_item): the refs are the approved plan the return reads, then the task.created records that
+      // released its items since entry, in record order. No plan gives [].
+      const plan = approvedPlanOf(snap, caseId, entryIndex);
+      const items = approvedItems(snap, caseId, entryIndex);
+      const released = snap.all
+        .filter((ev, index) => index > entryIndex && ev.type === 'task.created' && ev.payload.parentCaseId === caseId &&
+          items.some((w) => w.id === ev.payload.workItemId))
+        .map((ev) => ev.id);
+      recordBlock(run, caseId, 'no_work_item', 'no unreleased work item', plan === undefined ? [] : [plan.id, ...released]);
+      return blocked(caseId, 'no unreleased work item');
+    }
     const childId = newCaseId();
     if (!nonEmpty(childId)) throw new TypeError('newCaseId must return a non-empty string');
     const result = appendTransition(run, childId, SYSTEM, 'task.created', {
       parentCaseId: caseId,
       workItemId: item.id,
     });
-    return stopIfRefused(caseId, result);
+    return stopIfRefused(run, caseId, result);
   }
 
   // The file list of a task case (U16; Navigator Q1 and its challenge, session 771faa89ba2347cd9bcc5e2c44ac3484): the files of its
@@ -1640,7 +1727,7 @@ export function createEngine({
     const result = answerWrites(slotDef, slot, body);
     if (result.transition) {
       const { type, payload } = result.transition;
-      return stopIfRefused(caseId, appendTransition(run, caseId, ROLE_PROPOSE, type, payload));
+      return stopIfRefused(run, caseId, appendTransition(run, caseId, ROLE_PROPOSE, type, payload));
     }
     result.evidence.forEach(([type, payload]) => assertEvidence(type, payload));
     for (const [type, payload] of result.evidence) appendEvidence(run, caseId, type, payload);
@@ -1728,7 +1815,13 @@ export function createEngine({
       writeRecord('known', { known: ran.known });
       return { status: 'known', known: ran.known };
     }
-    if (!gaugeConfigured()) return { status: 'blocked', reason: 'gauge port not configured: ' + NECESSITY_CRITERION.id };
+    // U23 (tool block, spec 10.8 bullet 3): a request gate that blocks with no record writes its block here, with no refs. A judged gate block
+    // is not written here: judgeGauge reaches egressGate, which writes the egress_refusal block (Navigator Q4).
+    if (!gaugeConfigured()) {
+      const reason = 'gauge port not configured: ' + NECESSITY_CRITERION.id;
+      recordBlock(run, caseId, 'tool_block', reason, []);
+      return { status: 'blocked', reason };
+    }
     const judged = judgeGauge(run, caseId, slot, [NECESSITY_CRITERION], necessityBody(envelope));
     if (isGateBlock(judged)) return { status: 'blocked', reason: judged.blocked };
     if (judged !== null) {
@@ -1745,7 +1838,11 @@ export function createEngine({
     // A graph tool is answered by the graph port, not the tool port (U12; spec 10.3 bullet 17). Gate 1 has already checked that the
     // tool is on the allowlist. With no graph query the call is blocked with no record, as with the gauge port above.
     if (GRAPH_TOOLS.includes(envelope.tool)) {
-      if (!graphConfigured()) return { status: 'blocked', reason: 'graph port not configured: the tool needs the code graph (U12)' };
+      if (!graphConfigured()) {
+        const reason = 'graph port not configured: the tool needs the code graph (U12)';
+        recordBlock(run, caseId, 'tool_block', reason, []);
+        return { status: 'blocked', reason };
+      }
       return keepResult(checkedGraphResult(ports.graph.query(caseId, envelope.tool, structuredClone(envelope.arguments))));
     }
     // The tool call. The port returns the result as data; the result is stored with the record, so a repeat is known (gate 4).
@@ -1780,8 +1877,16 @@ export function createEngine({
       const view = viewOf(snapshot(), caseId);
       const attempts = slotAttemptsOf(view, step.slot);
       // A second known hit on one request is no progress (U9): it stops the slot with the no-progress outcome, read from the record.
-      const stop = slotStopOf(attempts, slotDef.budget.attempts) ?? (repeatedKnownOf(view, step.slot) ? 'no progress' : null);
-      if (stop !== null) return slotStopOutcome(caseId, step.slot, attempts, stop);
+      const attemptStop = slotStopOf(attempts, slotDef.budget.attempts);
+      const stop = attemptStop ?? (repeatedKnownOf(view, step.slot) ? 'no progress' : null);
+      if (stop !== null) {
+        // U23 (Navigator Q7): the block refers to what the stop read. An attempt stop reads the attempts; a known-repeat stop reads only the
+        // known request records, so it lists those and no attempts.
+        const refs = attemptStop !== null ? slotEventIdsOf(view, step.slot, 'evidence.slot_attempt')
+          : slotEventIdsOf(view, step.slot, 'evidence.request', (p) => p.outcome === 'known');
+        recordBlock(run, caseId, 'slot_stop', slotStopReasonOf(step.slot, stop), refs);
+        return slotStopOutcome(caseId, step.slot, attempts, stop);
+      }
       // The request carries the slot's schema and criteria (spec 10.2 bullet 7), and the coach once there is one.
       const args = {
         caseId, step, schema: slotDef.body, criteria: slotDef.criteria,
@@ -1817,7 +1922,14 @@ export function createEngine({
           // A refused request past its budget stops the slot, with the same best-attempt outcome as the attempt stop: a refused
           // request spends no attempt, so without this stop a propose call that keeps asking would loop (U9).
           if (done.used >= done.limit) {
-            return slotStopOutcome(caseId, step.slot, slotAttemptsOf(viewOf(snapshot(), caseId), step.slot), 'requests');
+            // U23 (Navigator Q6): the refs are the slot's attempts, then its requests, since entry. The request record just written is among them,
+            // and it is written before this block, so the block is the case's last event.
+            const after = viewOf(snapshot(), caseId);
+            recordBlock(run, caseId, 'slot_stop', slotStopReasonOf(step.slot, 'requests'), [
+              ...slotEventIdsOf(after, step.slot, 'evidence.slot_attempt'),
+              ...slotEventIdsOf(after, step.slot, 'evidence.request'),
+            ]);
+            return slotStopOutcome(caseId, step.slot, slotAttemptsOf(after, step.slot), 'requests');
           }
           // The coach names a criterion only when it is one of this slot: a model-supplied id is never echoed into the coach (U9).
           const named = slotDef.criteria.some((c) => c.id === envelope.request_reason.criterion_id) ? envelope.request_reason.criterion_id : null;
@@ -1836,7 +1948,11 @@ export function createEngine({
         verdict: codeVerdict(caseId, criterion.check, envelope.body),
       }));
       const stuck = verdicts.find(({ verdict }) => verdict?.blocked !== undefined);
-      if (stuck !== undefined) return blocked(caseId, stuck.verdict.blocked);
+      if (stuck !== undefined) {
+        // U23 (Navigator decision, kind criterion_unavailable, refs []): the first code check that could not run.
+        recordBlock(run, caseId, 'criterion_unavailable', stuck.verdict.blocked, []);
+        return blocked(caseId, stuck.verdict.blocked);
+      }
       // Each code verdict of this attempt, in priority order (U18; spec 10.3 bullet 18). A failed verdict carries its values, a pass carries null.
       // A blocked check never reaches here: it returns above and writes no attempt (documented limit (v)).
       const codeVerdicts = verdicts.map(({ criterion, verdict }) => ({
@@ -1858,7 +1974,9 @@ export function createEngine({
       } else {
         // A slot with gauge criteria is blocked, with no write and no coach, until the gauge port is configured (U7).
         if (gaugeCriteria.length > 0 && !gaugeConfigured()) {
-          return blocked(caseId, 'gauge port not configured: ' + gaugeCriteria[0].id);
+          const reason = 'gauge port not configured: ' + gaugeCriteria[0].id;
+          recordBlock(run, caseId, 'gauge_unconfigured', reason, []);
+          return blocked(caseId, reason);
         }
         const judged = judgeGauge(run, caseId, step.slot, gaugeCriteria, envelope.body);
         if (isGateBlock(judged)) return blocked(caseId, judged.blocked);
@@ -1893,7 +2011,12 @@ export function createEngine({
     // The work area is checked first, before any record (U16, Navigator Q4 and Q5). A refusal is a fault of the configuration, not an
     // attempt, so it writes nothing and counts no attempt. The port is not called.
     const areaProblem = workAreaProblem(workArea);
-    if (areaProblem !== null) return blocked(caseId, `work area refused: ${areaProblem}`);
+    if (areaProblem !== null) {
+      // U23 (Navigator decision, kind work_area_refused, refs []): checked before any record, so nothing is cited.
+      const reason = `work area refused: ${areaProblem}`;
+      recordBlock(run, caseId, 'work_area_refused', reason, []);
+      return blocked(caseId, reason);
+    }
     // U17 (Navigator decision): the egress gate runs before any record of the step. A refused code call writes its evidence.egress_refused
     // only, once for each case, role and reason, and no evidence.attempt. The refusal is written without a requeue, so the case is not run
     // again in this submit. The code port is not called.
@@ -1903,9 +2026,13 @@ export function createEngine({
     const since = view.evidence.filter(({ index }) => index > view.entryIndex).map(({ event }) => event);
     const attempts = since.filter((e) => e.type === 'evidence.attempt' && e.payload.state === state).length;
     if (attempts >= cap) {
-      const recorded = since.some((e) => e.type === 'evidence.attempts_exhausted' && e.payload.state === state);
-      if (!recorded) appendEvidence(run, caseId, 'evidence.attempts_exhausted', { state });
-      return blocked(caseId, state === 'Integrate' ? 'integrate attempts exhausted' : `code work attempts exhausted: ${state}`);
+      // U23 (Navigator Q10, re-decided: kind attempt_cap): the cap return writes its block, which refers to the attempts_exhausted record for
+      // this state, the one just written or the earlier one. A repeat with nothing in between writes no second block (recordBlock).
+      const exhausted = since.find((e) => e.type === 'evidence.attempts_exhausted' && e.payload.state === state) ??
+        appendEvidence(run, caseId, 'evidence.attempts_exhausted', { state });
+      const reason = state === 'Integrate' ? 'integrate attempts exhausted' : `code work attempts exhausted: ${state}`;
+      recordBlock(run, caseId, 'attempt_cap', reason, [exhausted.id]);
+      return blocked(caseId, reason);
     }
     appendEvidence(run, caseId, 'evidence.attempt', { step: step.target ?? 'work', state });
     // The per-call path runs only in Implement, where the scope applies (U16, Navigator Q7). Other states keep the single run() call.
@@ -1923,6 +2050,8 @@ export function createEngine({
   function codeWorkByCall(run, caseId, step, state) {
     const files = scopeFiles(taskScopeFiles(snapshot(), caseId));
     let last;
+    // U23 (Navigator decision): the ids of the evidence.scope records this run appended, the turns the cap return reads.
+    const scopeIds = [];
     for (let turn = 0; turn < CODE_CALL_MAX_TURNS; turn += 1) {
       // The reply is copied once here. The check and the tool call then read the same copy, so a getter in the port's object cannot
       // show one value to the check and another to the tool (review finding 1).
@@ -1948,13 +2077,15 @@ export function createEngine({
       const { call } = reply;
       const check = checkToolCall(call, files);
       const tool = typeof call.tool === 'string' ? call.tool : null;
-      appendEvidence(run, caseId, 'evidence.scope', { outOfScope: !check.allowed, tool, path: check.path, reason: check.reason });
+      scopeIds.push(appendEvidence(run, caseId, 'evidence.scope', { outOfScope: !check.allowed, tool, path: check.path, reason: check.reason }).id);
       if (!check.allowed) return null;
       const toolResult = callPort(ports, 'tool', 'call', { caseId, tool: call.tool, arguments: call.arguments });
       if (toolResult === undefined) throw new TypeError('tool port must return a result');
       last = toolResult;
     }
-    return blocked(caseId, `code call turns exhausted: ${state}`);
+    const reason = `code call turns exhausted: ${state}`;
+    recordBlock(run, caseId, 'call_turns_exhausted', reason, scopeIds);
+    return blocked(caseId, reason);
   }
 
   // The result of a code port step: its evidence is checked against the types the state allows, written, and the step's transition
@@ -1972,7 +2103,7 @@ export function createEngine({
     }
     for (const entry of result.evidence) appendEvidence(run, caseId, entry.type, entry.payload);
     if (step.target !== null && result.done) {
-      return stopIfRefused(caseId, appendTransition(run, caseId, SYSTEM, step.target, {}));
+      return stopIfRefused(run, caseId, appendTransition(run, caseId, SYSTEM, step.target, {}));
     }
     return null;
   }
@@ -1983,7 +2114,7 @@ export function createEngine({
     if (step.action === 'code_work') return codeWork(run, caseId, step);
     if (step.action === 'record' || step.action === 'close') {
       if (step.opens === 'task') return releaseWorkItem(run, caseId);
-      return stopIfRefused(caseId, appendTransition(run, caseId, SYSTEM, step.target, {}));
+      return stopIfRefused(run, caseId, appendTransition(run, caseId, SYSTEM, step.target, {}));
     }
     throw new TypeError(`unexpected step action ${step.action}`);
   }
@@ -2016,7 +2147,10 @@ export function createEngine({
     }
     const sel = selectStep(legalStepsOf(state, lastEvent, facts));
     if (sel.outcome === 'none') {
-      run.outcomes.set(caseId, blocked(caseId, blockReason(state, facts) ?? 'no legal step'));
+      // The open-child reason stays derived from the children (site 1). Only the no-cause case writes a block (Navigator decision).
+      const open = blockReason(state, facts);
+      if (open === null) recordBlock(run, caseId, 'no_legal_step', 'no legal step', []);
+      run.outcomes.set(caseId, blocked(caseId, open ?? 'no legal step'));
       return null;
     }
     const pick = sel.outcome === 'step' ? { step: sel.step } : chooseByTriage(run, caseId, sel.steps);
@@ -2200,9 +2334,10 @@ export function createEngine({
       recordSecretRefusal(run, { caseId, path: textProblem.path, pattern: textProblem.pattern, source: USER_TEXT_SOURCE });
       return { ok: false, reason: SECRET_REASON };
     }
+    // U23 (Navigator Q8): a refused free-text call returns ok false and leaves the case where it was, so it writes no block.
     const reply = gatedCall(run, caseId, 'triage', 'interpret', {
       caseId, text, events: closed, question: waiting === null ? null : QUESTION_TEXT,
-    }, ['user', 'case']);
+    }, ['user', 'case'], false);
     if (isGateBlock(reply)) return { ok: false, reason: reply.blocked };
     const read = fromTriageModel(reply) ? parseInterpretation(reply, closed) : { ok: false, reason: TRIAGE_FOREIGN_REPLY };
     // Every triage call is recorded with its validation result (spec 10.2 bullet 12). The input is what the port received; the
@@ -2318,6 +2453,16 @@ export function createEngine({
     return childViews(snap, caseId).filter((c) => c.state.state !== 'Closed').map((c) => c.caseId).sort();
   }
 
+  // The justification of a block (U20 and U23; spec 10.8 bullet 3), in one of two shapes that Array.isArray tells apart. The open-child
+  // statements come first and are unchanged. When they give nothing, the object of the case's own evidence.block is returned, and only when
+  // that event is the case's last event (Navigator Q1). Otherwise null. Read from the record only.
+  function justificationOf(snap, caseId) {
+    const view = viewOf(snap, caseId);
+    const open = blockJustificationOf(view.state, view.facts, openChildIdsOf(snap, caseId));
+    if (open !== null) return open;
+    return evidenceBlockJustification(caseId, (snap.byCase.get(caseId) ?? []).at(-1)?.event);
+  }
+
   // What an attach returns (spec 7.6; 10.8 bullet 2): the summary, the justification of a block, the changes since the last session and the next
   // step. The next step is the one the rules select now. Nothing is run: attach is a read of the rules (Navigator ruling, attach option A).
   function attachView(snap, caseId) {
@@ -2326,7 +2471,7 @@ export function createEngine({
     const sel = selectStep(legalStepsOf(view.state, view.lastEvent, view.facts));
     const nextStep = sel.outcome === 'step' ? { outcome: 'step', step: sel.step }
       : sel.outcome === 'tie' ? { outcome: 'tie', steps: sel.steps } : { outcome: 'none' };
-    const justification = blockJustificationOf(view.state, view.facts, openChildIdsOf(snap, caseId));
+    const justification = justificationOf(snap, caseId);
     const boundary = detachBoundary(snap.all.map((event, index) => ({ event, index })), caseId);
     return {
       summary: { ...summaryOf(view, children), justification },
@@ -2401,9 +2546,7 @@ export function createEngine({
   function blockJustification(caseId) {
     if (isSettingsCaseId(caseId)) throw new SettingsCaseError(caseId);
     if (isSessionCaseId(caseId)) throw new SessionCaseError(caseId);
-    const snap = snapshot();
-    const view = viewOf(snap, caseId);
-    return blockJustificationOf(view.state, view.facts, openChildIdsOf(snap, caseId));
+    return justificationOf(snapshot(), caseId);
   }
 
   // The read-only view of the cases in the record (U21; spec 4 table row "Read model and viewer"; spec 10.8 bullets 4 and 5). It writes nothing,
