@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createEngine, evidenceProblem } from '../src/engine.js';
+import { CODE_CALL_MAX_TURNS, CODE_WORK_MAX_ATTEMPTS, createEngine, evidenceProblem } from '../src/engine.js';
 import { legalSteps } from '../src/legal-steps.js';
 import { openEventRecord } from '../src/event-record.js';
 import { answerStringsOf } from '../src/gauge.js';
@@ -47,6 +47,8 @@ function world(t, {
   withGraph = true,
   triage,
   legalStepsOf,
+  code,
+  workArea,
 } = {}) {
   const record = openEventRecord(tmpDir(t));
   const calls = { propose: 0, gauge: 0, tool: 0, triage: 0 };
@@ -69,11 +71,17 @@ function world(t, {
     },
     tool: { call: () => { calls.tool += 1; return { hits: [] }; } },
   };
+  if (code !== undefined) ports.code = code;
   if (triage !== undefined) {
     ports.triage = Object.fromEntries(Object.entries(triage).map(([name, fn]) => [name, (arg) => { calls.triage += 1; return fn(arg); }]));
   }
   const engine = createEngine({
-    repositoryId: TEST_REPO, record, ports, newRequestId: () => `req-${++seq}`, ...(legalStepsOf !== undefined ? { legalStepsOf } : {}),
+    repositoryId: TEST_REPO,
+    record,
+    ports,
+    newRequestId: () => `req-${++seq}`,
+    ...(legalStepsOf !== undefined ? { legalStepsOf } : {}),
+    ...(workArea !== undefined ? { workArea } : {}),
   });
   return { record, engine, calls };
 }
@@ -303,12 +311,12 @@ describe('U23 slot_stop, requests exhausted: the refs are the attempts, then the
 // The code_work cap (spec 6, 10.3; U8) with an egress change in between (Navigator Q10, re-decided: kind attempt_cap).
 const PROPOSE_ROLE = { kind: 'role', role: 'propose' };
 const seedEvent = (record, caseId, actor, type, payload = {}) => record.append({ caseId, actor, type, payload });
-function seedPlanned(record, caseId) {
+function seedPlanned(record, caseId, files = []) {
   seedEvent(record, caseId, USER, 'change.created');
   seedEvent(record, caseId, USER, 'change.accepted');
   seedEvent(record, caseId, SYSTEM, 'evidence.slot_filled', { slot: 'requirements' });
   seedEvent(record, caseId, USER, 'change.requirements_approved');
-  seedEvent(record, caseId, SYSTEM, 'evidence.plan', { workItems: [{ id: 'w1', objective: 'first', files: [], dependsOn: [], covers: [] }] });
+  seedEvent(record, caseId, SYSTEM, 'evidence.plan', { workItems: [{ id: 'w1', objective: 'first', files, dependsOn: [], covers: [] }] });
   seedEvent(record, caseId, SYSTEM, 'evidence.slot_filled', { slot: 'plan' });
 }
 
@@ -359,5 +367,75 @@ describe('U23 attempt_cap: the code work cap blocks with its own justification, 
     const before = record.byCase('k1').length;
     engine.resume('k1');
     assert.equal(record.byCase('k1').length, before, 'a repeat cap run with nothing in between writes nothing');
+  });
+});
+
+describe('U23 new kinds, each with its own test (spec 10.8 bullet 3; Navigator decisions cb97a6ef00e24fe2828ad125119f319f)', () => {
+  it('no_legal_step: no step is legal and no open child explains the block, so the block has kind no_legal_step and refs []', (t) => {
+    const w = world(t, { legalStepsOf: () => [] });
+    const result = w.engine.submit(cmd('change.created', 'c1'));
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'no legal step' });
+    assert.deepEqual(blockOf(w.record, 'c1'), { kind: 'no_legal_step', reason: 'no legal step', refs: [] });
+    assert.equal(w.engine.blockJustification('c1').kind, 'no_legal_step');
+  });
+
+  it('transition_refused: a record step the rules refuse blocks the case with the rules reason, kind transition_refused and refs []', (t) => {
+    const w = world(t, { legalStepsOf: (state) => (state.state === 'Intake' ? [{ action: 'record', target: 'change.requirements_approved' }] : []) });
+    const result = w.engine.submit(cmd('change.created', 'c1'));
+    assert.equal(result.outcome.status, 'blocked');
+    assert.ok(result.outcome.reason.length > 0, 'the rules give a reason');
+    assert.deepEqual(blockOf(w.record, 'c1'), { kind: 'transition_refused', reason: result.outcome.reason, refs: [] });
+  });
+
+  it('criterion_unavailable: a plan check that needs the graph port, with no graph port, blocks with kind criterion_unavailable and refs []', (t) => {
+    const w = allowAll(world(t, {
+      withGraph: false,
+      proposeReplies: [{ kind: 'answer', body: { workItems: [{ id: 'w1', objective: 'first', files: ['a.js'], dependsOn: [], covers: [] }] } }],
+    }));
+    w.record.append({ caseId: 'c1', actor: USER, type: 'change.created', payload: {} });
+    w.record.append({ caseId: 'c1', actor: USER, type: 'change.accepted', payload: {} });
+    w.record.append({ caseId: 'c1', actor: SYSTEM, type: 'evidence.slot_filled', payload: { slot: 'requirements', requirementIds: ['r1'] } });
+    const result = w.engine.submit(cmd('change.requirements_approved', 'c1'));
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'plan_files_in_graph needs the code graph (U12)' });
+    assert.deepEqual(blockOf(w.record, 'c1'), {
+      kind: 'criterion_unavailable', reason: 'plan_files_in_graph needs the code graph (U12)', refs: [],
+    });
+  });
+
+  it('work_area_refused: a refused work area blocks the code step before any record, with kind work_area_refused and refs []', (t) => {
+    const w = world(t, { workArea: null });
+    seedPlanned(w.record, 'c1');
+    seedEvent(w.record, 'c1', USER, 'change.plan_approved');
+    seedEvent(w.record, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
+    const result = w.engine.submit(cmd('task.scope_recorded', 'k1', PROPOSE_ROLE));
+    assert.deepEqual(result.outcome, {
+      status: 'blocked', caseId: 'k1', reason: 'work area refused: the descriptor is missing or malformed',
+    });
+    assert.deepEqual(blockOf(w.record, 'k1'), {
+      kind: 'work_area_refused', reason: 'work area refused: the descriptor is missing or malformed', refs: [],
+    });
+    assert.equal(eventsOf(w.record, 'k1', 'evidence.attempt').length, 0, 'no attempt is written before the block');
+  });
+
+  it('call_turns_exhausted: each code run that runs out of turns writes a block whose refs are that run\'s scope records, in order; the attempt cap then ends the step', (t) => {
+    const w = allowAll(world(t, {
+      code: { next: () => ({ call: { tool: 'read_file', arguments: { path: 'a.js' } } }) },
+    }));
+    seedPlanned(w.record, 'c1', ['a.js']);
+    seedEvent(w.record, 'c1', USER, 'change.plan_approved');
+    seedEvent(w.record, 'k1', SYSTEM, 'task.created', { parentCaseId: 'c1', workItemId: 'w1' });
+    const result = w.engine.submit(cmd('task.scope_recorded', 'k1', PROPOSE_ROLE));
+    // A turn-cap block is retried through the attempt cap (documented limit), so the step ends with the attempt cap.
+    assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'k1', reason: 'code work attempts exhausted: Implement' });
+    const scopes = eventsOf(w.record, 'k1', 'evidence.scope').map((e) => e.id);
+    assert.equal(scopes.length, CODE_CALL_MAX_TURNS * CODE_WORK_MAX_ATTEMPTS, 'one scope record per turn, in every run');
+    const turnBlocks = eventsOf(w.record, 'k1', 'evidence.block').filter((e) => e.payload.kind === 'call_turns_exhausted');
+    assert.equal(turnBlocks.length, CODE_WORK_MAX_ATTEMPTS, 'one turn block per run');
+    turnBlocks.forEach((e, run) => {
+      assert.equal(e.payload.reason, 'code call turns exhausted: Implement');
+      assert.deepEqual(e.payload.refs, scopes.slice(run * CODE_CALL_MAX_TURNS, (run + 1) * CODE_CALL_MAX_TURNS));
+    });
+    assert.equal(w.engine.blockJustification('k1').kind, 'attempt_cap', 'the last block is the cap that ended the step');
+    assert.equal(w.record.byCase('k1').at(-1).type, 'evidence.block', 'the block is the last write of the step');
   });
 });

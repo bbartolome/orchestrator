@@ -495,7 +495,7 @@ describe('engine loop: release gate and port output (spec 7.4, 10.2, 10.4)', () 
       caseId: 'c1',
       reason: 'gauge port not configured: plan_verifiable',
     });
-    assert.deepEqual(typesOf(result.events), ['change.requirements_approved', 'evidence.model_call']);
+    assert.deepEqual(typesOf(result.events), ['change.requirements_approved', 'evidence.model_call', 'evidence.block']);
     assert.equal(countOf(record, 'c1', 'evidence.plan'), 0);
     assert.equal(countPlanSlots(record, 'c1'), 0);
     assert.equal(engine.state('c1').state, 'Plan');
@@ -679,8 +679,8 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
       caseId: 'c1',
       reason: 'gauge port not configured: requirements_testable',
     });
-    assert.deepEqual(typesOf(result.events), ['change.accepted', 'evidence.model_call']);
-    assert.equal(record.all().length, before + 2);
+    assert.deepEqual(typesOf(result.events), ['change.accepted', 'evidence.model_call', 'evidence.block']);
+    assert.equal(record.all().length, before + 3);
     assert.equal(ports.calls.propose, 1);
   });
 
@@ -696,8 +696,8 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
       caseId: 'k1',
       reason: 'gauge port not configured: scope_reason_from_case_file',
     });
-    assert.deepEqual(typesOf(result.events), ['task.created', 'evidence.model_call']);
-    assert.equal(record.all().length, before + 2);
+    assert.deepEqual(typesOf(result.events), ['task.created', 'evidence.model_call', 'evidence.block']);
+    assert.equal(record.all().length, before + 3);
     assert.equal(ports.calls.propose, 1);
   });
 
@@ -714,8 +714,8 @@ describe('engine loop: the missing gauge port and the plan code criteria (spec 9
       caseId: 'c1',
       reason: 'gauge port not configured: plan_verifiable',
     });
-    assert.deepEqual(typesOf(result.events), ['change.requirements_approved', 'evidence.model_call']);
-    assert.equal(record.all().length, before + 2);
+    assert.deepEqual(typesOf(result.events), ['change.requirements_approved', 'evidence.model_call', 'evidence.block']);
+    assert.equal(record.all().length, before + 3);
     assert.equal(fillArgs.length, 1);
     assert.equal(fillArgs[0].coach, undefined);
   });

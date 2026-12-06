@@ -157,11 +157,11 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
     const engine = createEngine({ ...storeEgress(record), record, ports, legalStepsOf: tieRules });
     const result = engine.submit(cmd('change.created', 'c1'));
     assert.equal(asked, 1);
-    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call']);
+    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call', 'evidence.block']);
     assert.equal(result.events[1].payload.output, null);
     assert.deepEqual(result.events[1].payload.result, { ok: false, reason: 'not an offered step' });
     assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'triage answer not a legal step' });
-    assert.equal(record.byCase('c1').length, 2);
+    assert.equal(record.byCase('c1').length, 3);
   });
 
   // U11a (spec 10.2 bullets 11 and 12; parent ruling). The tie path checks the reply's model like the interpret path. Nothing throws
@@ -178,31 +178,31 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
   it('a tie reply that names the propose model is refused: recorded with ok false, the case blocked, no step applied, the state stays Intake (spec 10.2 bullet 11)', (t) => {
     const reply = { model: 'fake-propose', choice: TIE[0] };
     const { record, engine, result } = tieWith(t, { choose: () => reply });
-    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call']);
+    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call', 'evidence.block']);
     const call = result.events[1].payload;
     assert.equal(call.model, 'fake-propose');
     assert.deepEqual(call.output, { raw: JSON.stringify(reply), truncated: false });
     assert.deepEqual(call.result, { ok: false, reason: REFUSED });
     assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: REFUSED });
     assert.equal(engine.state('c1').state, 'Intake');
-    assert.equal(record.byCase('c1').length, 2);
+    assert.equal(record.byCase('c1').length, 3);
   });
 
   it('a tie reply from a model that is neither gauge nor propose is refused the same way, even though it names an offered step (spec 10.2 bullet 11)', (t) => {
     const reply = { model: 'other-model', choice: TIE[0] };
     const { record, engine, result } = tieWith(t, { choose: () => reply });
-    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call']);
+    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call', 'evidence.block']);
     assert.equal(result.events[1].payload.model, 'other-model');
     assert.deepEqual(result.events[1].payload.result, { ok: false, reason: REFUSED });
     assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: REFUSED });
     assert.equal(engine.state('c1').state, 'Intake');
-    assert.equal(record.byCase('c1').length, 2);
+    assert.equal(record.byCase('c1').length, 3);
   });
 
   it('a tie reply with no model name is recorded with the gauge model as its name, a bounded raw copy and ok false, and the case is blocked (spec 10.2 bullet 12; parent ruling)', (t) => {
     const reply = { choice: TIE[0] };
     const { result } = tieWith(t, { choose: () => reply });
-    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call']);
+    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call', 'evidence.block']);
     const call = result.events[1].payload;
     assert.equal(call.model, 'fake-gauge');
     assert.deepEqual(call.output, { raw: JSON.stringify(reply), truncated: false });
@@ -212,7 +212,7 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
 
   it('a tie reply that is null is recorded with the raw copy null and ok false, and the case is blocked; no throw (parent ruling)', (t) => {
     const { result } = tieWith(t, { choose: () => null });
-    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call']);
+    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.model_call', 'evidence.block']);
     const call = result.events[1].payload;
     assert.equal(call.model, 'fake-gauge');
     assert.deepEqual(call.output, { raw: 'null', truncated: false });
@@ -224,9 +224,9 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
     let asked = 0;
     const { record, result } = tieWith(t, { choose: () => { asked += 1; return { model: 'fake-gauge', choice: TIE[0] }; } }, { models: false });
     assert.equal(asked, 0);
-    assert.deepEqual(typesOf(result.events), ['change.created']);
+    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.block']);
     assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'the triage port or model is not configured' });
-    assert.equal(record.byCase('c1').length, 1);
+    assert.equal(record.byCase('c1').length, 2);
   });
 
   it('models that are equal at call time block as not configured: no triage call, no model_call, no step (spec 10.2 bullet 11)', (t) => {
@@ -238,13 +238,13 @@ describe('engine: structured commands, triage and determinism (spec 6, 10.2)', (
     ports.models = { propose: 'same', gauge: 'same' };
     const result = engine.submit(cmd('change.created', 'c1'));
     assert.equal(asked, 0);
-    assert.deepEqual(typesOf(result.events), ['change.created']);
+    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.block']);
     assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'the triage port or model is not configured' });
   });
 
   it('a triage port with no choose method gives the same blocked outcome with no throw (interpret path rule)', (t) => {
     const { result } = tieWith(t, {});
-    assert.deepEqual(typesOf(result.events), ['change.created']);
+    assert.deepEqual(typesOf(result.events), ['change.created', 'evidence.block']);
     assert.deepEqual(result.outcome, { status: 'blocked', caseId: 'c1', reason: 'the triage port or model is not configured' });
   });
 
