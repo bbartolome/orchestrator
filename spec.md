@@ -348,11 +348,12 @@ sequenceDiagram
   participant Agent
   participant Engine
   Note over Engine: The system stopped during a task case
-  Engine->>Engine: start again, make the state again from the event record
+  Engine->>Engine: restart, then make the state again from the event record
   User->>Agent: new session: "Continue the refund work"
   Agent->>Engine: attach the session
   Engine-->>Agent: case summary, changes since the last session, next step
-  Engine->>Engine: continue the open task case from its last event
+  Note over Agent: attach runs no step
+  Agent->>Engine: continue the open task case from its last event
 ```
 
 ## 8. Ontology and policy reasoning
